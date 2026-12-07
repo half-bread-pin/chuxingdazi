@@ -25,6 +25,7 @@ hs_err_pid*.log
 
 # ---- 构建成品 APK ----
 /*.apk
+/dist/
 
 # ---- 腾讯 SDK 本地 AAR 留档（2026-11-22 依赖已切官方 maven，仅本地留档不入仓库）----
 app/libs/
