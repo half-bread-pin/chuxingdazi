@@ -31,8 +31,8 @@ android {
         applicationId = "com.visualzyzy.chuxingdazi"
         minSdk = 24
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
         multiDexEnabled = true
         // 按 ABI 出小包：-PtargetAbi=arm64-v8a（真机红米）；不传该参数保持 universal 现状
         val targetAbi = (project.findProperty("targetAbi") as? String)?.takeIf { it.isNotBlank() }
