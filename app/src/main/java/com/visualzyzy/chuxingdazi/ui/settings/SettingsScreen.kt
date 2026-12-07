@@ -1,5 +1,6 @@
 package com.visualzyzy.chuxingdazi.ui.settings
 
+import android.content.ClipData
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
@@ -83,9 +84,9 @@ fun SettingsScreen(
     var showAbout by remember { mutableStateOf(false) }
     var showCertDialog by remember { mutableStateOf(false) }
     var showPrivacy by remember { mutableStateOf(false) }
-    // P61（2026-11-03）问题22：软件显示配色（明亮/暗色/跟随系统）
+    // 软件显示配色（明亮/暗色/跟随系统）
     val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
-    // P76（2026-11-05）：标记管理入口的点位总数角标
+    // 标记管理入口的点位总数角标
     val markerCount by viewModel.placeCount.collectAsStateWithLifecycle()
     var showThemeDialog by remember { mutableStateOf(false) }
     var showClearConfirm by remember { mutableStateOf(false) }
@@ -111,9 +112,25 @@ fun SettingsScreen(
     LaunchedEffect(exportDone) {
         exportDone?.let { result ->
             android.widget.Toast.makeText(context, "已备份 ${result.count} 个点位 → ${result.path}", android.widget.Toast.LENGTH_LONG).show()
-            runCatching {
-                val intent = viewModelShareIntent(context)
-                context.startActivity(Intent.createChooser(intent, "分享备份"))
+            val uri = result.shareUri
+            if (uri == null) {
+                android.widget.Toast.makeText(context, "备份已保存，分享不可用", android.widget.Toast.LENGTH_SHORT).show()
+            } else {
+                runCatching {
+                    val send = Intent(Intent.ACTION_SEND).apply {
+                        type = "application/json"
+                        putExtra(Intent.EXTRA_STREAM, uri)
+                        // createChooser 只会把目标 Intent 的 ClipData 授权带给最终选中的应用；
+                        // 仅 EXTRA_STREAM + FLAG_GRANT_READ_URI_PERMISSION 时对方常读不到文件
+                        clipData = ClipData.newRawUri("backup", uri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    context.startActivity(Intent.createChooser(send, "分享备份"))
+                }.onFailure {
+                    android.widget.Toast.makeText(
+                        context, "备份已保存，分享面板打开失败", android.widget.Toast.LENGTH_LONG,
+                    ).show()
+                }
             }
             viewModel.consumeExport()
         }
@@ -132,7 +149,7 @@ fun SettingsScreen(
 
     val importPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let {
-            // 第十六轮：选文件后先解析冲突预览，确认对话框列出增/覆盖/保留/本地独有
+            // 选文件后先解析冲突预览，确认对话框列出增/覆盖/保留/本地独有
             viewModel.prepareImport(context, it)
         }
     }
@@ -170,10 +187,9 @@ fun SettingsScreen(
                     )
                 }
             },
-            // 第三十三轮（2026-11-15，用户需求）：按钮随冲突状态切换——
-            // 无同 ID 冲突 = 取消/确认（此时 keepBoth 两个取值行为完全等价：同 id 冲突分支根本
-            // 不进，名称撞车的 "(2)" 后缀在无冲突分支与模式无关，传 false 即可）；
-            // 有冲突 = 取消/保留两者/覆盖，「覆盖」恒为主色（原冲突态的琥珀色用户不要）。
+            // 按钮随冲突状态切换：无同 ID 冲突 = 取消/确认（keepBoth 两取值行为等价：同 id
+            // 冲突分支不进，名称撞车的 "(2)" 后缀在无冲突分支与模式无关，传 false 即可）；
+            // 有冲突 = 取消/保留两者/覆盖，「覆盖」恒为主色。
             confirmButton = {
                 if (pv.hasConflicts) {
                     Row {
@@ -272,8 +288,7 @@ fun SettingsScreen(
     }
 
     if (showPrivacy) {
-        // P64（2026-11-03）问题18 / 2026-11-17 腾讯版改版 / 2026-11-22 收敛为两份：腾讯协议可点击超链接
-        // （与 S01 同一组 URL；点击用系统浏览器打开）
+        // 腾讯协议可点击超链接（与 S01 同一组 URL；点击用系统浏览器打开）
         val linkColor = MaterialTheme.colorScheme.primary
         val underline = androidx.compose.ui.text.style.TextDecoration.Underline
         val privacyText = androidx.compose.ui.text.buildAnnotatedString {
@@ -326,7 +341,7 @@ fun SettingsScreen(
         )
     }
 
-    // 2026-11-17 腾讯版新需求：「更新行政区划数据」三态弹窗（确认 → 更新中（实时进度）→ 完成 2 秒自关）
+    // 「更新行政区划数据」三态弹窗（确认 → 更新中（实时进度）→ 完成 2 秒自关）
     val districtStep by viewModel.districtDialogStep.collectAsStateWithLifecycle()
     val districtProgress by viewModel.districtProgress.collectAsStateWithLifecycle()
     if (districtStep == 1) {
@@ -382,7 +397,7 @@ fun SettingsScreen(
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
             .statusBarsPadding()
-            // P62（2026-11-03）问题19：内容避开系统导航栏（三键导航时不被底栏盖住）
+            // 内容避开系统导航栏（三键导航时不被底栏盖住）
             .navigationBarsPadding(),
     ) {
         Row(
@@ -391,8 +406,8 @@ fun SettingsScreen(
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 10.dp),
         ) {
-            // P63（2026-11-03）问题21：暗色模式下标题与返回箭头走 onBackground（=浅白），
-            // 不再依赖默认 LocalContentColor（暗色下是黑色，看不见）
+            // 暗色模式下标题与返回箭头走 onBackground（=浅白），
+            // 不依赖默认 LocalContentColor（暗色下是黑色，看不见）
             Icon(
                 imageVector = Icons.AutoMirrored.Filled.ArrowBack,
                 contentDescription = "返回",
@@ -426,12 +441,12 @@ fun SettingsScreen(
                     valueColor = if (akConfigured) Color(0xFF1B7F3B) else com.visualzyzy.chuxingdazi.ui.theme.warningAmber(androidx.compose.foundation.isSystemInDarkTheme()),
                 ) { onOpenAk() }
                 Divider()
-                // 2026-11-17 腾讯版新需求：手动更新省-市行政区划数据（自动每 2 个月一次，启动时检查）
+                // 手动更新省-市行政区划数据（自动每 2 个月一次，启动时检查）
                 SettingsRow(title = "更新行政区划数据", value = "") {
                     viewModel.showDistrictConfirm()
                 }
                 Divider()
-                // 第十六轮（优化建议）：定位权限有自己的标题行——「未授权」不再被误读成密钥未授权
+                // 定位权限有自己的标题行——「未授权」不被误读成密钥未授权
                 SettingsRow(title = "定位权限", value = "") {}
                 val (label, labelColor) = when (locPerm) {
                     SettingsViewModel.LocPerm.OK_FOREGROUND -> "仅使用期间 · 正常" to Color(0xFF1B7F3B)
@@ -466,13 +481,12 @@ fun SettingsScreen(
                 }
             }
 
-            // R10（第七轮 2026-11-06）：「点位显示」→「管理」
             SettingsCard("管理") {
                 SettingsRow(title = "清单管理", value = "") { onOpenLists() }
                 Divider()
                 SettingsRow(title = "分类管理", value = "") { onOpenCategories() }
                 Divider()
-                // P76（2026-11-05）：新增「标记管理」——查看/改名/换分类/清单归属/到访/删除（不含新增标记）
+                // 标记管理：查看/改名/换分类/清单归属/到访/删除（不含新增标记）
                 SettingsRow(
                     title = "标记管理",
                     value = "共 $markerCount 个",
@@ -480,7 +494,7 @@ fun SettingsScreen(
                 ) { onOpenMarkers() }
             }
 
-            // P61（2026-11-03）问题22：软件显示配色 —— 明亮模式 / 暗色模式 / 跟随系统，全局立即生效
+            // 软件显示配色：明亮模式 / 暗色模式 / 跟随系统，全局立即生效
             val themeLabel = when (themeMode) {
                 Prefs.THEME_LIGHT -> "明亮模式"
                 Prefs.THEME_DARK -> "暗色模式"
@@ -491,14 +505,12 @@ fun SettingsScreen(
                     showThemeDialog = true
                 }
                 Divider()
-                // P76（2026-11-05）：导航说明/导航语音从「点位显示」移入「通用」
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(text = "导航说明", fontSize = 13.5.sp)
-                        // P38（2026-11-02）：文案改为用户指定表述
                         Text(
                             text = "导航界面是否提示本软件导航可能有误差",
                             fontSize = 10.5.sp,
@@ -512,10 +524,8 @@ fun SettingsScreen(
                     )
                 }
                 Divider()
-                // P60（2026-11-03）问题20：百度语音 4 项参数的填写入口——
-                // 第十六轮（优化建议）：内置 TTS 引擎未接入（决策 #35，实际播报恒为系统语音），
-                // 决策 #82/#35：导航语音恒「跟随系统」单一文案（腾讯 navix 经 setTTSPlayer 桥接系统语音，
-                // 无内置 TTS 选项）；引擎接入（V1.1）后再评估恢复参数表单。
+                // 导航语音恒「跟随系统」单一文案（腾讯 navix 经 setTTSPlayer 桥接系统语音，
+                // 无内置 TTS 选项）；引擎接入后再评估恢复百度语音参数表单。
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
@@ -564,7 +574,7 @@ fun SettingsScreen(
         }
     }
 
-    // P61（2026-11-03）问题22：配色三选一弹窗
+    // 配色三选一弹窗
     if (showThemeDialog) {
         androidx.compose.material3.AlertDialog(
             onDismissRequest = { showThemeDialog = false },
@@ -712,23 +722,4 @@ private fun Divider() {
             .height(1.dp)
             .background(MaterialTheme.colorScheme.outlineVariant),
     )
-}
-
-private fun viewModelShareIntent(context: android.content.Context): Intent {
-    // 由屏层直接构造分享意图（BackupManager.shareIntent 需要 FileProvider）
-    val dir = java.io.File(
-        android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS),
-        "",
-    )
-    val latest = dir.listFiles { f -> f.name.startsWith("我的出行搭子备份-") }?.maxByOrNull { it.lastModified() }
-    val uri = androidx.core.content.FileProvider.getUriForFile(
-        context,
-        context.packageName + ".fileprovider",
-        latest ?: throw IllegalStateException("未找到备份文件"),
-    )
-    return Intent(Intent.ACTION_SEND).apply {
-        type = "application/json"
-        putExtra(Intent.EXTRA_STREAM, uri)
-        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-    }
 }

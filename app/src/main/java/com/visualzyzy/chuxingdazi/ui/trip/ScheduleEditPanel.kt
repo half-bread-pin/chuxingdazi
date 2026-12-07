@@ -76,6 +76,8 @@ fun ScheduleEditPanel(
     // 点它关本面板、以源段同日期同时长开 S15 新建模式（见 TripTimelineScreen duplicateTarget 分支）。
     // 第三十二轮（2026-11-15）：按钮移到标题行日期右侧、文本改「＋添加安排」（样式仿「在地图上显示」）。
     onRepeat: (() -> Unit)? = null,
+    // 「到这里去」：关闭面板并进路线规划（终点 = 本点位）；仅编辑态传入。
+    onGoHere: (() -> Unit)? = null,
     // 第二十五轮复测修正（2026-11-15，用户反馈）：再安排一段**不再预填源段时间**——
     // 预填完全相同时间 = 一保存就和源段原样重叠，毫无意义；改空白时间由用户自己填
     //（日期仍预填源段日期——通常还是那天；时间空态显示「--:--」引导点开时间选择器）。
@@ -168,15 +170,35 @@ fun ScheduleEditPanel(
             // 移到标题行日期右侧、文本改「＋添加安排」，样式对齐 S14 顶栏「在地图上显示」
             //（主色文字、无底色胶囊）；仍为编辑模式独有，点它关本面板开新建模式。
             if (onRepeat != null) {
-                Text(
-                    text = "＋添加安排",
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier
-                        .clickable { onRepeat() }
-                        .padding(horizontal = 6.dp, vertical = 8.dp),
-                )
+                // 编辑态右侧两行文字竖排；整列右缘与 ✕ 留 10dp，避免贴着关闭键。
+                // 13sp 显式 lineHeight：不配会继承 bodyLarge 的 23sp 行框，两行间距被撑开。
+                Column(
+                    horizontalAlignment = Alignment.End,
+                    modifier = Modifier.padding(end = 10.dp),
+                ) {
+                    if (onGoHere != null) {
+                        Text(
+                            text = "到这里去",
+                            fontSize = 13.sp,
+                            lineHeight = 17.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier
+                                .clickable { onGoHere() }
+                                .padding(horizontal = 6.dp, vertical = 4.dp),
+                        )
+                    }
+                    Text(
+                        text = "＋添加安排",
+                        fontSize = 13.sp,
+                        lineHeight = 17.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier
+                            .clickable { onRepeat() }
+                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                    )
+                }
             }
             Text(
                 text = "✕",

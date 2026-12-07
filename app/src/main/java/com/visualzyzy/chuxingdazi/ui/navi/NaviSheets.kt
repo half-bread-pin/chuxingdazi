@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -67,6 +68,10 @@ import kotlin.math.sqrt
  *  步行/骑行的算路只有起终点（官方无途经点参数）→ 有途经点时该行禁用并说明。
  *  2026-11-21 方案 A 落地（#20 收口）：步行/骑行 native 崩溃根因（引擎地图登记表空表）
  *  随「全 App 改用导航包内置地图库」消除，入口按上述口径恢复可用。
+ *  2026-11-26 α 方案落地：11-20「步行/骑行的算路只有起终点 → 有途经点时该行禁用」
+ *  历史口径作废（11-25 真机试验推翻，wayPoints 全模式透传，见
+ *  docs/步行骑行途经点导航试验报告-20261125.md）；应用内导航三方式均可带途经点
+ *  （App 上限 15 个，引擎实测 16、17 起 err=2999 整单拒算）。
  */
 @Composable
 fun NaviMethodSheet(
@@ -83,10 +88,14 @@ fun NaviMethodSheet(
     // 导航 SDK 自建地图 → 引擎「地图登记表」填充 → 步行/骑行 native 0x58 崩溃根因
     // 链消除（真机 T2/T2b 验证：引导面板/路线彩线/驾车回归全过，见
     // docs/导航SDK自建地图-MapView共存备选方案.md §九）。应用内导航恢复
-    // **驾车/步行/骑行**；公交仍禁用（官方无 NavigatorBus）。步行/骑行的官方算路
-    // 参数只有起终点（无途经点）→ 有途经点时该行禁用并说明。
-    val inAppEnabled = travelMode != TravelMode.TRANSIT &&
-        (travelMode == TravelMode.DRIVING || viaCount == 0)
+    // **驾车/步行/骑行**。2026-11-26 α 方案落地：步行/骑行算路带途经点（11-25
+    // 真机定案），本行不再因途经点置灰。2026-11-26 S31 应用内公交导航落地：
+    // 公交行解除置灰（组合式实现=步行引擎真引导+乘车段编排，官方无 NavigatorBus
+    // 也不需要）；S16 只在方案已算出的 PLANNED 态可达，与 S10 状态天然联动。
+    val inAppEnabled = true
+    // 面板是应用内全屏浮层（不是 Dialog 窗口），系统 BACK 不会自动触发 onDismissRequest；
+    // 不在这里接管就会穿透到路由层，直接退出路线规划页。面板可见期间 BACK 只收起面板。
+    BackHandler(enabled = true) { onDismiss() }
     androidx.compose.foundation.layout.Box(modifier = Modifier.fillMaxSize()) {
         // 全屏 scrim（点击空白处收起）
         Box(
@@ -122,14 +131,13 @@ fun NaviMethodSheet(
                 MethodRow(
                     title = "应用内导航",
                     subtitle = when {
-                        // 遗留 #17（2026-11-18）：百度版文案残留改腾讯口径
-                        inAppEnabled -> "腾讯导航 SDK · 语音播报 · 路口放大图"
+                        // 2026-11-26 S31：公交行启用（步行引擎真引导+乘车提示卡）
                         travelMode == TravelMode.TRANSIT ->
-                            // 公交无导航引擎（官方无 NavigatorBus），维持置灰口径
-                            "公交暂不支持应用内导航 · 请用下面的地图 App"
-                        else ->
-                            // 步行/骑行有途经点：官方算路参数只有起终点（无途经点）
-                            "步行/骑行导航不支持途经点 · 请移除途经点或改用地图 App"
+                            "腾讯公交数据 · 步行引导 · 乘车提示"
+                        viaCount > 0 ->
+                            // 2026-11-26 α 方案：步行/骑行算路带途经点（App 上限 15）
+                            "腾讯导航 SDK · 途经点会带走（最多15个）"
+                        else -> "腾讯导航 SDK · 语音播报 · 路口放大图"
                     },
                     tint = androidx.compose.material3.MaterialTheme.colorScheme.primary,
                     enabled = inAppEnabled,
@@ -184,15 +192,25 @@ fun NaviMethodSheet(
                     onCopy()
                 }
                 Spacer(modifier = Modifier.height(6.dp))
+                // 底部按钮只是收起面板＝次要操作，样式跟随 S10「预览」次按钮
+                // （surfaceVariant 底 + Medium 字重），不做主色实心，免得抢走方式行的注意力。
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(44.dp)
-                        .background(Primary, RoundedCornerShape(13.dp))
+                        .background(
+                            androidx.compose.material3.MaterialTheme.colorScheme.surfaceVariant,
+                            RoundedCornerShape(13.dp),
+                        )
                         .clickable(onClick = onDismiss),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Text(text = "开始", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                    Text(
+                        text = "取消",
+                        color = androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
                 }
                 Spacer(modifier = Modifier.navigationBarsPadding())
             }
@@ -206,8 +224,8 @@ private fun Material3SurfaceColor(): Color = androidx.compose.material3.Material
 /** 跳转外部地图前「途经点会丢失」二次确认（§6 S16 产品规则）。
  *  「不再提示」复选框样式同 S20 导航说明；勾选后点任一按钮都回传勾选值
  *  （RouteScreen 落 Prefs），直接关闭弹窗不回传。
- *  2026-11-20：步行/骑行的应用内导航同样不支持途经点 → [inAppAvailable]=false 时
- *  不再显示「改用应用内导航」按钮（此时没有能保留途经点的去处，只确认丢失）。 */
+ *  [inAppAvailable]=false 时只确认途经点丢失；四种方式的应用内导航均支持带途经点
+ *  （公交为分段拼接），当前调用方 RouteScreen 恒传 true。 */
 @Composable
 fun ViaDropConfirmDialog(
     viaCount: Int,

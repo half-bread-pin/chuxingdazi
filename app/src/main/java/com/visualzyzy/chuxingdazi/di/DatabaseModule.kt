@@ -6,6 +6,7 @@ import com.visualzyzy.chuxingdazi.data.db.ChuxingdaziDatabase
 import com.visualzyzy.chuxingdazi.data.db.dao.CategoryDao
 import com.visualzyzy.chuxingdazi.data.db.dao.DistrictDao
 import com.visualzyzy.chuxingdazi.data.db.dao.ListDao
+import com.visualzyzy.chuxingdazi.data.db.dao.PackingDao
 import com.visualzyzy.chuxingdazi.data.db.dao.PlaceDao
 import com.visualzyzy.chuxingdazi.data.db.dao.PlaceListDao
 import com.visualzyzy.chuxingdazi.data.db.dao.ScheduleDao
@@ -46,6 +47,7 @@ object DatabaseModule {
                 ChuxingdaziDatabase.MIGRATION_6_7,
                 ChuxingdaziDatabase.MIGRATION_7_8,
                 ChuxingdaziDatabase.MIGRATION_8_9,
+                ChuxingdaziDatabase.MIGRATION_9_10,
             )
             .build()
 
@@ -57,6 +59,9 @@ object DatabaseModule {
 
     @Provides
     fun provideListDao(db: ChuxingdaziDatabase): ListDao = db.listDao()
+
+    @Provides
+    fun providePackingDao(db: ChuxingdaziDatabase): PackingDao = db.packingDao()
 
     @Provides
     fun providePlaceDao(db: ChuxingdaziDatabase): PlaceDao = db.placeDao()

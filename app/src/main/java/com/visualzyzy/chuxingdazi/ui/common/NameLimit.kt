@@ -83,8 +83,8 @@ object NameLimit {
     /** 截断到宽度 ≤ 上限（保证逐字累加不超界）。 */
     fun truncateToLimit(text: String): String = truncateTo(text, MAX_WIDTH)
 
-    /** 截断到指定宽度上限（clampTo 用）。 */
-    private fun truncateTo(text: String, maxWidth: Float): String {
+    /** 截断到指定宽度上限（clampTo 与存储层兜底共用同一份宽度语义）。 */
+    fun truncateTo(text: String, maxWidth: Float): String {
         var w = 0f
         val sb = StringBuilder()
         for (c in text) {

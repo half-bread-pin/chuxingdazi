@@ -43,6 +43,7 @@ ticket/
 build_test/
 build_*.log
 test_*.log
+.tmp_*.log
 .tmp_shots/
 *.hprof
 Thumbs.db

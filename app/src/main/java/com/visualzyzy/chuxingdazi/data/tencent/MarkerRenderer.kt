@@ -212,7 +212,7 @@ class MarkerRenderer(context: Context) {
         val c = sizePx / 2f + 4
         val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             this.style = Paint.Style.FILL_AND_STROKE
-            setColor(0xFF0E7490.toInt())
+            setColor(0xFF147D78.toInt())
             strokeWidth = 2.5f * density
         }
         canvas.drawCircle(c, c, sizePx / 2f, fill)

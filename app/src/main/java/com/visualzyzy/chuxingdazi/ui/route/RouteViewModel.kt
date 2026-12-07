@@ -276,8 +276,8 @@ class RouteViewModel @Inject constructor(
         if (stops.isEmpty()) return
         val existing = wayStops.value
         val merged = (existing + stops).distinctBy { it.placeId ?: it.key }
-        if (merged.size > 8) {
-            errorMsg.value = "途经点最多 8 个"
+        if (merged.size > 15) {
+            errorMsg.value = "途经点最多 15 个"
             return
         }
         wayStops.value = merged
@@ -361,8 +361,16 @@ class RouteViewModel @Inject constructor(
                 }
             } catch (e: RoutePlanException) {
                 if (e.sdkMsg != null) {
-                    // SDK 明说原因（373「起终点距离超长」等）→ 简短弹窗提示；不再红字双报
+                    // SDK 明说原因（373「起终点距离超长」等）→ 简短弹窗优先（2026-11-26 审计
+                    // 修复：诊断分支不得掩盖 sdkMsg——跨城远距 373 曾被误报「无公交覆盖」）。
+                    // 仅 sdkMsg 为空（回包正常但无方案）才进下方诊断二查分停运性/覆盖性。
                     planFailDialogMsg.value = e.sdkMsg
+                } else if (mode.value == TravelMode.TRANSIT && wayStops.value.isEmpty()) {
+                    // 断链场景 B（§3.4，2026-11-26 S31）：无途经点全链无公交 → 二查诊断
+                    // 停运性/覆盖性话术（诊断请求失败退回通用文案）
+                    errorMsg.value = runCatching {
+                        RoutePlanner.diagnoseTransitFailure(appContext, LatLng(o.lat, o.lng), LatLng(d.lat, d.lng), city)
+                    }.getOrNull() ?: (e.message ?: "未能规划出路线，可能是距离过远或该方式不支持此路线")
                 } else {
                     errorMsg.value = e.message
                 }

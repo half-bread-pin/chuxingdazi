@@ -10,6 +10,7 @@ import com.visualzyzy.chuxingdazi.data.db.ChuxingdaziDatabase
 import com.visualzyzy.chuxingdazi.data.db.dao.TripCountRow
 import com.visualzyzy.chuxingdazi.data.db.entity.CategoryEntity
 import com.visualzyzy.chuxingdazi.data.db.entity.ListEntity
+import com.visualzyzy.chuxingdazi.data.db.entity.PackingItemEntity
 import com.visualzyzy.chuxingdazi.data.db.entity.PlaceEntity
 import com.visualzyzy.chuxingdazi.data.db.entity.PlaceListEntity
 import com.visualzyzy.chuxingdazi.data.db.entity.ScheduleEntity
@@ -17,6 +18,8 @@ import com.visualzyzy.chuxingdazi.data.db.entity.TripEntity
 import com.visualzyzy.chuxingdazi.data.db.entity.TripPlaceEntity
 import com.visualzyzy.chuxingdazi.data.model.IconCatalog
 import com.visualzyzy.chuxingdazi.data.repo.BuiltinCategories
+import com.visualzyzy.chuxingdazi.data.repo.PACKING_NAME_MAX_WIDTH
+import com.visualzyzy.chuxingdazi.ui.common.NameLimit
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -35,14 +38,13 @@ import kotlinx.serialization.json.jsonObject
 
 /**
  * 备份 JSON（§5.5）。字段名与设计文档逐字对齐。
- * 第三十五轮（2026-11-15，用户需求）：version 改小数版本制，当前 0.5——为未来不同版本备份
- * 在导入时做版本间处理预留；version 当前只记录、不参与导入分支。解析容错：旧开发期整数
- * 版本（1–5）的 JSON 整数可直接解码为 Double，缺字段取默认值，旧备份导入不受影响。
+ * version 为小数版本制，当前 1.0（物资清单随备份扩展）；version 只记录、不参与导入分支。
+ * 解析容错：旧版 0.5 备份缺 packingItems 字段 → 空列表，导入行为与原先一致。
  */
 @Serializable
 data class BackupFile(
     val format: String = "chuxingdazi-backup",
-    val version: Double = 0.5,
+    val version: Double = 1.0,
     val exportedAt: Long,
     val categories: List<CategoryDto> = emptyList(),
     val lists: List<ListDto> = emptyList(),
@@ -51,6 +53,7 @@ data class BackupFile(
     val trips: List<TripDto> = emptyList(),
     val tripPlaces: List<TripPlaceDto> = emptyList(),
     val schedules: List<ScheduleDto> = emptyList(),
+    val packingItems: List<PackingItemDto> = emptyList(),
 )
 
 @Serializable
@@ -110,6 +113,18 @@ data class ScheduleDto(
     val sortHint: Int = 0,
 )
 
+/**
+ * 物资清单（§5.5 packingItems）。只带内容与顺序：isDone 属于当前准备进度，
+ * 换机/重导入后从未确认开始，因此不进备份字段。
+ */
+@Serializable
+data class PackingItemDto(
+    val id: String,
+    val tripId: String,
+    val name: String,
+    val sortOrder: Int = 0,
+)
+
 data class ImportReport(
     val places: Int,
     val lists: Int,
@@ -144,7 +159,12 @@ data class ImportPreview(
     val hasConflicts: Boolean get() = conflictPlaces + conflictLists + conflictTrips + conflictSchedules > 0
 }
 
-data class ExportResult(val path: String, val count: Int)
+data class ExportResult(
+    val path: String,
+    val count: Int,
+    /** 可分享 Uri：API29+ = MediaStore Uri；API<29 = FileProvider Uri；null = 仅保存。 */
+    val shareUri: Uri? = null,
+)
 
 /**
  * 备份/恢复（§5.5 + S13）：
@@ -162,6 +182,7 @@ class BackupManager @Inject constructor(
 
     private val categoryDao get() = db.categoryDao()
     private val listDao get() = db.listDao()
+    private val packingDao get() = db.packingDao()
     private val placeDao get() = db.placeDao()
     private val placeListDao get() = db.placeListDao()
     private val tripDao get() = db.tripDao()
@@ -196,13 +217,16 @@ class BackupManager @Inject constructor(
             trips = trips.map { TripDto(it.id, it.name, it.startDate, it.endDate) },
             tripPlaces = exportTripPlaces(),
             schedules = exportSchedules(),
+            packingItems = packingDao.allForBackup().map {
+                PackingItemDto(it.id, it.tripId, it.name, it.sortOrder)
+            },
         )
         val body = json.encodeToString(dto)
         // 第三十三轮（2026-11-15，用户需求）：文件名精确到秒——用户可能在一天内、一分钟内
         // 多次导出，同名靠 MediaStore 加 " (1)" 后缀不直观，秒级时间戳天然唯一、按名可排序
         val name = "我的出行搭子备份-${SimpleDateFormat("yyyyMMdd-HHmmss", Locale.CHINA).format(Date())}.json"
-        val path = writeToDownloads(name, body)
-        return ExportResult(path, places.size)
+        val (path, shareUri) = writeToDownloads(name, body)
+        return ExportResult(path, places.size, shareUri)
     }
 
     private suspend fun exportPlaceLists(): List<PlaceListDto> =
@@ -218,9 +242,9 @@ class BackupManager @Inject constructor(
             ScheduleDto(it.id, it.tripId, it.placeId, it.planDate, it.startMin, it.endMin, it.sortHint)
         }
 
-    private fun writeToDownloads(name: String, body: String): String {
-        val safeBody = body
-        return if (Build.VERSION.SDK_INT >= 29) {
+    /** 写入 Download：返回「展示路径 + 可分享 Uri」；写不进去删登记后抛出（不把空文件当成功）。 */
+    private fun writeToDownloads(name: String, body: String): Pair<String, Uri?> =
+        if (Build.VERSION.SDK_INT >= 29) {
             val values = android.content.ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, name)
                 put(MediaStore.Downloads.MIME_TYPE, "application/json")
@@ -229,19 +253,32 @@ class BackupManager @Inject constructor(
             val resolver = appResolver()
             val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                 ?: throw IllegalStateException("无法写入 Download")
-            resolver.openOutputStream(uri)?.use { it.write(safeBody.toByteArray(Charsets.UTF_8)) }
-            values.clear()
-            values.put(MediaStore.Downloads.IS_PENDING, 0)
-            resolver.update(uri, values, null, null)
-            "Download/$name"
+            try {
+                val out = resolver.openOutputStream(uri)
+                    ?: throw IllegalStateException("无法写入备份文件")
+                out.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                resolver.update(
+                    uri,
+                    android.content.ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) },
+                    null,
+                    null,
+                )
+            } catch (e: Exception) {
+                runCatching { resolver.delete(uri, null, null) }
+                throw e
+            }
+            "Download/$name" to uri
         } else {
             val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
             if (!dir.exists()) dir.mkdirs()
             val file = File(dir, name)
-            file.writeText(safeBody, Charsets.UTF_8)
-            file.absolutePath
+            file.writeText(body, Charsets.UTF_8)
+            val ctx = appContextForShare ?: throw IllegalStateException("Context 未注入")
+            val shareUri = runCatching {
+                androidx.core.content.FileProvider.getUriForFile(ctx, ctx.packageName + ".fileprovider", file)
+            }.getOrNull()
+            file.absolutePath to shareUri
         }
-    }
 
     /** 列出 Download 里本应用导出的备份文件（MediaStore 查询，自有贡献文件可直接读）。 */
     fun listBackups(): List<Pair<android.net.Uri, String>> {
@@ -277,22 +314,6 @@ class BackupManager @Inject constructor(
 
     /** 由 App 层注入 ContentResolver（BackupManager 是纯 Kotlin 单例，不持有 Context）。 */
     var resolverProvider: (() -> android.content.ContentResolver)? = null
-
-    /** 分享入口（S13：备份后给「分享」）。 */
-    fun shareIntent(path: String): android.content.Intent {
-        val ctx = appContextForShare ?: throw IllegalStateException("Context 未注入")
-        val file = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), File(path).name)
-        val uri = androidx.core.content.FileProvider.getUriForFile(
-            ctx,
-            ctx.packageName + ".fileprovider",
-            file,
-        )
-        return android.content.Intent(android.content.Intent.ACTION_SEND).apply {
-            type = "application/json"
-            putExtra(android.content.Intent.EXTRA_STREAM, uri)
-            addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-    }
 
     var appContextForShare: Context? = null
 
@@ -365,48 +386,61 @@ class BackupManager @Inject constructor(
             // 1) 分类：内置只合并更新；自定义按 id/名称处理
             val catIdMap = mutableMapOf<String, String>()
             val existingCats = categoryDao.getAll()
+            // 本次导入已落地/占用的名字（随循环实时更新，避免同一次导入内新名再撞唯一索引）
+            val catNames = existingCats.mapTo(mutableSetOf()) { it.name }
             for (dto in parsed.categories) {
                 val builtin = dto.isBuiltin == 1
                 val sameId = existingCats.firstOrNull { it.id == dto.id }
                 if (builtin) {
                     if (sameId != null) {
+                        // 内置名也可能与本地另一条分类重名（内置分类可改名，用户可能又建了
+                        // 同名自定义分类）——直接写 dto.name 会撞 UNIQUE(name) 让整次导入回滚
+                        val name = uniqueName(dto.name, catNames - sameId.name)
                         categoryDao.update(
                             sameId.copy(
-                                name = dto.name, iconKey = sanitizeCategoryIconKey(dto), color = dto.color,
+                                name = name, iconKey = sanitizeCategoryIconKey(dto), color = dto.color,
                                 sortIndex = dto.sortIndex, fieldSchema = dto.fieldSchema.toString(),
                                 updatedAt = System.currentTimeMillis(),
                             ),
                         )
+                        catNames.remove(sameId.name)
+                        catNames.add(name)
                         mergedCategories++
                     } else {
                         // 内置分类本地缺失（如被手动清库）→ 照 builtin 补种
+                        val name = uniqueName(dto.name, catNames)
                         categoryDao.insert(
                             CategoryEntity(
-                                id = dto.id, name = dto.name, iconKey = sanitizeCategoryIconKey(dto), color = dto.color,
+                                id = dto.id, name = name, iconKey = sanitizeCategoryIconKey(dto), color = dto.color,
                                 sortIndex = dto.sortIndex, isBuiltin = true,
                                 fieldSchema = dto.fieldSchema.toString(),
                                 createdAt = System.currentTimeMillis(), updatedAt = System.currentTimeMillis(),
                             ),
                         )
+                        catNames.add(name)
                         mergedCategories++
                     }
                     catIdMap[dto.id] = dto.id
                     continue
                 }
                 if (sameId != null && !keepBoth) {
+                    // 覆盖改名也要查重：排除本行旧名后顺延 (2)、(3)…
+                    val name = uniqueName(dto.name, catNames - sameId.name)
                     categoryDao.update(
                         sameId.copy(
-                            name = dto.name, iconKey = sanitizeCategoryIconKey(dto), color = dto.color, sortIndex = dto.sortIndex,
+                            name = name, iconKey = sanitizeCategoryIconKey(dto), color = dto.color, sortIndex = dto.sortIndex,
                             fieldSchema = dto.fieldSchema.toString(),
                             updatedAt = System.currentTimeMillis(),
                         ),
                     )
+                    catNames.remove(sameId.name)
+                    catNames.add(name)
                     catIdMap[dto.id] = dto.id
                     continue
                 }
                 if (sameId != null && keepBoth) {
                     val newId = UUID.randomUUID().toString()
-                    val name = uniqueName(dto.name, existingCats.map { c -> c.name }.toSet())
+                    val name = uniqueName(dto.name, catNames)
                     categoryDao.insert(
                         CategoryEntity(
                             id = newId, name = name,
@@ -415,19 +449,20 @@ class BackupManager @Inject constructor(
                             createdAt = System.currentTimeMillis(), updatedAt = System.currentTimeMillis(),
                         ),
                     )
+                    catNames.add(name)
                     catIdMap[dto.id] = newId
                     continue
                 }
-                // 同名不同 id（UNIQUE 拒绝）→ 加后缀
-                val nameClash = categoryDao.findByName(dto.name)
-                val finalName = if (nameClash != null) dto.name + "(2)" else dto.name
+                // 同名不同 id（UNIQUE 拒绝）→ 从 (2)、(3)… 顺延
+                val name = uniqueName(dto.name, catNames)
                 categoryDao.insert(
                     CategoryEntity(
-                        id = dto.id, name = finalName, iconKey = sanitizeCategoryIconKey(dto), color = dto.color,
+                        id = dto.id, name = name, iconKey = sanitizeCategoryIconKey(dto), color = dto.color,
                         sortIndex = dto.sortIndex, fieldSchema = dto.fieldSchema.toString(),
                         createdAt = System.currentTimeMillis(), updatedAt = System.currentTimeMillis(),
                     ),
                 )
+                catNames.add(name)
                 catIdMap[dto.id] = dto.id
             }
 
@@ -438,12 +473,15 @@ class BackupManager @Inject constructor(
                 val sameId = listDao.getById(dto.id)
                 when {
                     sameId != null && !keepBoth -> {
-                        listDao.update(sameId.copy(name = dto.name, color = dto.color, sortIndex = dto.sortIndex, updatedAt = System.currentTimeMillis()))
+                        val name = uniqueName(dto.name, existingLists - sameId.name)
+                        listDao.update(sameId.copy(name = name, color = dto.color, sortIndex = dto.sortIndex, updatedAt = System.currentTimeMillis()))
+                        existingLists.remove(sameId.name)
+                        existingLists.add(name)
                         listIdMap[dto.id] = dto.id
                     }
                     sameId != null && keepBoth -> {
                         val newId = UUID.randomUUID().toString()
-                        val name = if (dto.name in existingLists) dto.name + "(2)" else dto.name
+                        val name = uniqueName(dto.name, existingLists)
                         listDao.insert(
                             ListEntity(newId, name, dto.color, dto.sortIndex, System.currentTimeMillis(), System.currentTimeMillis()),
                         )
@@ -451,7 +489,7 @@ class BackupManager @Inject constructor(
                         listIdMap[dto.id] = newId
                     }
                     else -> {
-                        val name = if (listDao.findByName(dto.name) != null) dto.name + "(2)" else dto.name
+                        val name = uniqueName(dto.name, existingLists)
                         listDao.insert(
                             ListEntity(dto.id, name, dto.color, dto.sortIndex, System.currentTimeMillis(), System.currentTimeMillis()),
                         )
@@ -537,6 +575,27 @@ class BackupManager @Inject constructor(
                 }
             }
 
+            // 4c) 物资清单（§5.5）：行程导入之后执行，tripIdMap / validTripIds 已就绪。
+            // 备份不带 isDone——覆盖同 id 时保留本地勾选状态，保留两者时新建未确认项。
+            for (dto in parsed.packingItems) {
+                val tid = tripIdMap[dto.tripId] ?: dto.tripId
+                if (tid !in validTripIds) continue // 孤儿清单项跳过（不计数、不报错）
+                val name = NameLimit.truncateTo(dto.name.trim(), PACKING_NAME_MAX_WIDTH)
+                if (name.isBlank()) continue
+                val now = System.currentTimeMillis()
+                val sameId = packingDao.getById(dto.id)
+                when {
+                    sameId == null ->
+                        packingDao.insert(PackingItemEntity(dto.id, tid, name, false, dto.sortOrder, now, now))
+                    !keepBoth ->
+                        // 覆盖：只更新名称/顺序/所属行程，本地 isDone 原样保留
+                        packingDao.update(sameId.copy(tripId = tid, name = name, sortOrder = dto.sortOrder, updatedAt = now))
+                    else ->
+                        // 保留两者：同 id 冲突 → 改新 id 新建，本地那条不动
+                        packingDao.insert(PackingItemEntity(UUID.randomUUID().toString(), tid, name, false, dto.sortOrder, now, now))
+                }
+            }
+
             // 5) placeList（引用重映射后插入，IGNORE 挡重）
             for (dto in parsed.placeLists) {
                 val pid = placeIdMap[dto.placeId] ?: dto.placeId
@@ -603,13 +662,6 @@ class BackupManager @Inject constructor(
         return ImportReport(importedPlaces, importedLists, mergedCategories, importedTrips, importedSchedules, skippedSchedules)
     }
 
-    private fun uniqueName(base: String, taken: Set<String>): String {
-        if (base !in taken) return base
-        var i = 2
-        while ("$base($i)" in taken) i++
-        return "$base($i)"
-    }
-
     // ---------- 清空 ----------
 
     /** 清空所有业务数据（内置分类保留 = 种子；§5.2 外键级联会带走 trip_place/schedule/place_list）。 */
@@ -618,10 +670,19 @@ class BackupManager @Inject constructor(
             placeDao.deleteAll()
             listDao.deleteAll()
             tripDao.deleteAll()
+            packingDao.deleteAll() // 物资清单：显式清，不依赖行程删除的级联
             placeListDao.deleteAll()
             tripPlaceDao.deleteAll()
             scheduleDao.deleteAll()
             trafficLegDao.deleteAll() // P7 交通腿缓存：非业务数据，清空时一并清
         }
     }
+}
+
+/** 名字查重：已占用则从 base(2)、(3)… 顺延到第一个空位。 */
+internal fun uniqueName(base: String, taken: Set<String>): String {
+    if (base !in taken) return base
+    var i = 2
+    while ("$base($i)" in taken) i++
+    return "$base($i)"
 }

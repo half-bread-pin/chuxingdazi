@@ -7,7 +7,8 @@ import androidx.room.Index
 import androidx.room.PrimaryKey
 
 /**
- * 点位（§5.2 place 表）。坐标一律 BD09LL，Double 保留 6 位小数。
+ * 点位（§5.2 place 表）。坐标一律 GCJ02（腾讯地图直出直用）；
+ * v7→v8 迁移已把存量 BD09 点位换算，禁止再次转换。Double 保留 6 位小数。
  *
  * 注意：category_id 外键**不写 onDelete**（保持 RESTRICT）——删自定义分类时先在事务里
  * 把点位改到 other 再删分类，防止漏写退回落点时连带删掉点位（§5.2 注释）。

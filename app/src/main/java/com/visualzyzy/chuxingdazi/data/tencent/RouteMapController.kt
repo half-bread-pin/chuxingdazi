@@ -86,9 +86,7 @@ class RouteMapController {
      *  定样 2026-11-22）。alpha 烘进箭头位图跟线同步淡显；虚线段不挂——白箭头落在虚线
      *  缺口上会碎。 */
     private fun arrowOpts(opts: PolylineOptions, alpha: Int, d: Float): PolylineOptions =
-        opts.arrow(true)
-            .arrowTexture(directionArrow(scaleAlpha(0xFFFFFFFF.toInt(), alpha), d, chevronCache))
-            .arrowSpacing(120)
+        attachChevron(opts, scaleAlpha(0xFFFFFFFF.toInt(), alpha), d, chevronCache)
 
     fun clear() {
         overlays.forEach { runCatching { it.remove() } }
@@ -215,6 +213,26 @@ class RouteMapController {
                 scheme.steps.forEachIndexed { i, step ->
                     val pts = bridged(step.points, scheme.steps, i)
                     if (pts.size < 2) return@forEachIndexed
+                    if (step.degraded) {
+                        // §3.4 警示段（2026-11-26 审计修复轮落地，方案原文「a 后画警示段」）：
+                        // 该段无公交 · 步行替代——深灰疏虚线（与普通步行灰虚线 8/8 区分：14/12 更长断口）
+                        // + 起点断点标记（警示黄「!」圆点，即断点 a 位置）；无箭头（虚线段不挂箭头惯例）
+                        overlays.add(
+                            map.addPolyline(
+                                PolylineOptions()
+                                    .latLngs(pts)
+                                    .width(6 * d)
+                                    .colorType(PolylineOptions.ColorType.LINE_COLOR_ARGB)
+                                    .color(scaleAlpha(0xFF6B7482.toInt(), alphaOf(i)))
+                                    .pattern(listOf(14, 12))
+                                    .zIndex(1),
+                            ),
+                        )
+                        map.addMarker(
+                            MarkerOptions(pts.first()).icon(breakPointIcon()).anchor(0.5f, 0.5f).zIndex(16f),
+                        )?.let { overlays.add(it) }
+                        return@forEachIndexed
+                    }
                     if (step.kind == RouteStepKind.WALK) {
                         // 步行灰虚线（2026-11-23 改 pattern() 原生虚线；8+8 比 S26 的 14+10 更细腻）
                         overlays.add(
@@ -438,6 +456,16 @@ class RouteMapController {
     private fun density(): Float = mapView?.resources?.displayMetrics?.density ?: 2.6f
 
     companion object {
+        /** S31 乘车段复用同一套 SDK 白 chevron（禁止第二份复制实现）；[colorArgb] 已含 alpha。 */
+        fun attachChevron(
+            opts: PolylineOptions,
+            colorArgb: Int,
+            d: Float,
+            cache: MutableMap<Int, BitmapDescriptor>? = null,
+        ): PolylineOptions = opts.arrow(true)
+            .arrowTexture(directionArrow(colorArgb, d, cache))
+            .arrowSpacing(120)
+
         /** S30 路线预览：车段默认主色（与 S10 路线页主色一致）与步行灰。 */
         private val ROUTE_MAIN_COLOR = 0xFF2A7DE1.toInt()
         private val WALK_GRAY = 0xFF8A93A3.toInt()
@@ -492,6 +520,36 @@ class RouteMapController {
             val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = colorArgb }
             canvas.drawCircle(size / 2f, size / 2f, size / 2f - 2f, stroke)
             canvas.drawCircle(size / 2f, size / 2f, size / 2f - 2f, fill)
+            return BitmapDescriptorFactory.fromBitmap(bmp)
+        }
+
+        /** 警示断点图标（2026-11-26 审计修复轮 §3.4）：公交降级段起点的断点 a 标记——
+         *  警示黄实心圆 + 白描边 + 白色「!」（与站点圆点同构、颜色语义区分）。
+         *  图形常量，构建一次复用（每次重画都 new 位图会给每个降级段各建一份）。 */
+        fun breakPointIcon(): BitmapDescriptor = breakPointIconDesc
+
+        private val breakPointIconDesc: BitmapDescriptor by lazy { buildBreakPointIcon() }
+
+        private fun buildBreakPointIcon(): BitmapDescriptor {
+            val size = 18
+            val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bmp)
+            val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = 3f
+                color = 0xFFFFFFFF.toInt()
+            }
+            val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFF0A624.toInt() }
+            canvas.drawCircle(size / 2f, size / 2f, size / 2f - 2f, stroke)
+            canvas.drawCircle(size / 2f, size / 2f, size / 2f - 2f, fill)
+            val bang = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = 0xFFFFFFFF.toInt()
+                textSize = 11f
+                textAlign = Paint.Align.CENTER
+                isFakeBoldText = true
+            }
+            val y = size / 2f - (bang.descent() + bang.ascent()) / 2f
+            canvas.drawText("!", size / 2f, y, bang)
             return BitmapDescriptorFactory.fromBitmap(bmp)
         }
 

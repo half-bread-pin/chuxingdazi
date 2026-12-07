@@ -5,6 +5,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.doublePreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -171,5 +172,16 @@ object Prefs {
 
     suspend fun setDistrictLastUpdated(context: Context, epochMs: Long) {
         context.dataStore.edit { it[KEY_DISTRICT_LAST_UPDATED] = epochMs }
+    }
+
+    // 行政区划连续失败计数（只存 DataStore、不进备份）：自动更新连续失败达到上限后
+    // 本轮不再重试（时间戳按成功口径前移），到期后重新获得重试次数
+    private val KEY_DISTRICT_FAIL_COUNT = intPreferencesKey("district_fail_count")
+
+    fun districtFailCount(context: Context): Flow<Int> =
+        context.dataStore.data.map { it[KEY_DISTRICT_FAIL_COUNT] ?: 0 }
+
+    suspend fun setDistrictFailCount(context: Context, count: Int) {
+        context.dataStore.edit { it[KEY_DISTRICT_FAIL_COUNT] = count }
     }
 }

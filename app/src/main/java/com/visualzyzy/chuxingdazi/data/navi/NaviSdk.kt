@@ -146,10 +146,12 @@ object NaviSdk {
     }
 
     /**
-     * 发起应用内导航算路（§6 S12；驾车专用——步行/骑行 S16 置灰等 SDK 修复）。
+     * 发起应用内导航算路（§6 S12）。
      * 成功 = [pendingRouteId] + [pendingTravelMode] 已记录 + onResult(true)，
      * 调用方随即启动 NavGuideActivity；失败给原因。
-     * 官方文档口径：步行/骑行算路只有起点/终点（无途经点参数）——途经点仅驾车可用。
+     * 2026-11-26 起 α 方案落地：驾车/步行/骑行算路均带途经点（wayPoints 全模式
+     * 透传，11-25 真机定案）；途经点上限 15 个（引擎实测 16、17 起服务端整单
+     * 拒算 err=2999，见 docs/步行骑行途经点数量上限测试-20261126.md）。
      */
     fun routePlanToNavi(
         context: Context,
@@ -164,6 +166,8 @@ object NaviSdk {
             onResult(false, "应用内导航暂不支持公交")
             return
         }
+        // 途经点上限 15（引擎实测 16，留 1 余量；与驾车跳转线口径一致）
+        val via = via.take(15)
         val navigator = navigator(context, naviMode)
         if (navigator == null) {
             onResult(false, "导航引擎未就绪")
@@ -177,14 +181,17 @@ object NaviSdk {
                 .end(point(end.first, end.second))
                 .options(DriveRoutePlanOptions.Companion.newBuilder().build())
                 .build()
-            // 步行/骑行走官方 quick start 裸请求形态（不传 options）——7.10.0 的
-            // Walk/RideRoutePlanOptions 曾在真机 startNavigation 崩溃排查中作为变量消除
+            // 步行/骑行仍不传 options——7.10.0 的 Walk/RideRoutePlanOptions 曾在真机
+            // startNavigation 崩溃排查中作为变量消除；途经点按 α 方案条件带上
+            // （11-25 真机定案 wayPoints 全模式透传，空途经点保持裸线形态）
             NaviTravelMode.WALKING -> RoutePlanRequester.Companion.newBuilder(NavRouteReqParam.TravelMode.TravelModeWalking)
                 .start(point(start.first, start.second))
+                .apply { if (via.isNotEmpty()) wayPoints(via.map { point(it.first, it.second) }) }
                 .end(point(end.first, end.second))
                 .build()
             NaviTravelMode.BIKING -> RoutePlanRequester.Companion.newBuilder(NavRouteReqParam.TravelMode.TravelModeRiding)
                 .start(point(start.first, start.second))
+                .apply { if (via.isNotEmpty()) wayPoints(via.map { point(it.first, it.second) }) }
                 .end(point(end.first, end.second))
                 .build()
         }
@@ -257,23 +264,22 @@ class SystemTtsBridge private constructor(context: Context) {
 
     private val appContext = context.applicationContext
     private var tts: TextToSpeech? = null
-    private var ready = false
     private var triedEngine: String? = null
 
-    /** 引擎未就绪期间的待播队列（导航播报是时序敏感的，容量小、溢出丢最旧）。 */
-    private val pending = ArrayDeque<String>()
+    /** 引擎未就绪期间的待播队列：ready 判定与入队/出队同锁，杜绝「先判未就绪 → 就绪并倒空 → 才入队」的竞态。 */
+    private val queue = TtsPendingQueue(PENDING_MAX)
 
+    @Synchronized
     fun ensure() {
         if (tts != null) return
         tts = TextToSpeech(appContext) { status -> onInitResult(status, "default") }
     }
 
     private fun onInitResult(status: Int, engineLabel: String) {
-        ready = status == TextToSpeech.SUCCESS
-        if (ready) {
+        if (status == TextToSpeech.SUCCESS) {
             // setLanguage 返回码：0 可用 / -1 缺数据 / -2 不支持（无中文语音包时播报静音的直接证据）
-            val langResult = runCatching { tts?.setLanguage(Locale.CHINA) }.getOrNull()
-            flushPending()
+            runCatching { tts?.setLanguage(Locale.CHINA) }
+            queue.onReady().forEach { doSpeak(it) }
             return
         }
         // 2026-11-16 一加/ColorOS 实测：系统默认引擎 init 立即失败（status=-1）。
@@ -291,7 +297,7 @@ class SystemTtsBridge private constructor(context: Context) {
         val next = names.firstOrNull { it != triedEngine && it != defaultEngine }
             ?: names.firstOrNull { it != triedEngine }
         if (next == null) {
-            dropPending()
+            queue.clearAll()
             return
         }
         triedEngine = next
@@ -307,29 +313,17 @@ class SystemTtsBridge private constructor(context: Context) {
 
     fun speak(text: String) {
         ensure()
-        if (ready) {
-            doSpeak(text)
-        } else {
-            // 引擎未就绪：缓存待 ready 补播（旧实现直接 skip，首条播报丢失的根因）
-            synchronized(pending) {
-                if (pending.size >= PENDING_MAX) pending.removeFirst()
-                pending.addLast(text)
-            }
-        }
+        if (queue.offer(text)) doSpeak(text)
     }
 
-    private fun flushPending() {
-        val texts = synchronized(pending) {
-            if (pending.isEmpty()) return
-            val copy = pending.toList()
-            pending.clear()
-            copy
-        }
-        texts.forEach { doSpeak(it) }
-    }
-
-    private fun dropPending() {
-        synchronized(pending) { pending.clear() }
+    /**
+     * 到达收口清队（用户令 2026-11-26）：导航到达目的地时，清掉尚未播报的积压语音
+     * **（到达类播报除外——保留最后一条含「到达/目的地」的条目）**；正在播放的那条
+     * 不受影响（不调 [TextToSpeech.stop]，TTS 引擎内部已接队列无法选择性清除，
+     * 只精确清本桥的待播缓存）。
+     */
+    fun clearPendingKeepArrival() {
+        queue.clearKeepArrival()
     }
 
     fun pause() = runCatching { tts?.stop() }.isSuccess
@@ -338,8 +332,7 @@ class SystemTtsBridge private constructor(context: Context) {
     fun release() {
         runCatching { tts?.shutdown() }
         tts = null
-        ready = false
-        dropPending()
+        queue.clearAll()
     }
 }
 

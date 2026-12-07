@@ -67,6 +67,8 @@ class NavGuideActivity : FragmentActivity() {
 
     private fun onGuideArriving() {
         runOnUiThread {
+            // 用户令 2026-11-26：到达时清掉未播报的积压语音（到达播报除外，正在播放不动）
+            com.visualzyzy.chuxingdazi.data.navi.SystemTtsBridge.shared(this).clearPendingKeepArrival()
             mainHandler.postDelayed({
                 if (!isFinishing && !isDestroyed) exitNavi()
             }, 1500)

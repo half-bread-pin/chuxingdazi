@@ -12,7 +12,7 @@ import org.junit.Test
 
 /**
  * 备份 DTO 序列化往返（字段模板升级 2026-11-21）：places[].customSchema 可选字段——
- * 新备份带数组、旧备份缺省 null；version 保持 0.5 不做版本分支。
+ * 新备份带数组、旧备份缺省 null；旧 0.5 串仍可解码，当前导出 1.0。
  */
 class BackupDtoTest {
 

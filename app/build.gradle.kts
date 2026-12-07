@@ -34,6 +34,11 @@ android {
         versionCode = 1
         versionName = "1.0.0"
         multiDexEnabled = true
+        // 按 ABI 出小包：-PtargetAbi=arm64-v8a（真机红米）；不传该参数保持 universal 现状
+        val targetAbi = (project.findProperty("targetAbi") as? String)?.takeIf { it.isNotBlank() }
+        if (targetAbi != null) {
+            ndk { abiFilters += targetAbi }
+        }
         // 腾讯 SDK 默认 universal（地图 5 ABI 含 x86_64 可模拟器、导航 3 ABI：arm64/v7a/armeabi）。
         // 若需按 ABI 拆分减体积，参照设计文档 §11.5 加 ndk.abiFilters / splits.abi。
         // 🔴 决策 #114（2026-11-18）：manifest 绝不携带 key。lbssearch 请求 key 全部走运行时

@@ -319,7 +319,7 @@ private fun OrderingScreen(
     onTwoOpt: () -> Unit,
     onDone: () -> Unit,
 ) {
-    // 长按拖拽排序（点位最多 8 个，一列纵排 + 位移交换即可）
+    // 长按拖拽排序（点位最多 15 个，一列纵排 + 位移交换即可）
     var dragIndex by remember { mutableStateOf(-1) }
     var dragOffsetY by remember { mutableFloatStateOf(0f) }
     val rowHeightPx = with(LocalDensity.current) { 46.dp.toPx() }

@@ -747,7 +747,7 @@ class MapController(context: Context) {
         val map = mapView?.map ?: return
         runCatching { tempMarker?.remove() }
         val rendered = markerRenderer.getMarkerBitmap(
-            colorHex = "#0E7490",
+            colorHex = "#147D78",
             iconKey = "other_point",
             label = label,
             sizeDp = 26,
@@ -765,7 +765,7 @@ class MapController(context: Context) {
             marqueeTargets.add(
                 MarqueeTarget(
                     label = label,
-                    colorHex = "#0E7490",
+                    colorHex = "#147D78",
                     iconKey = "other_point",
                     sizeDp = 26,
                     selected = false,

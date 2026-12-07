@@ -414,12 +414,16 @@ private fun SegStrip(scheme: RouteScheme, mode: TravelMode, modifier: Modifier =
             StripPill(text = modeLabel(mode), colorArgb = Primary, filled = false)
         } else if (mode == TravelMode.TRANSIT) {
             scheme.steps.forEach { step ->
-                if (step.kind == RouteStepKind.WALK) {
+                if (step.degraded) {
+                    // §3.4 降级段（2026-11-26 审计修复轮）：警示黄描边胶囊，与普通步行灰胶囊区分
+                    StripPill(text = "无公交·步行", colorArgb = Color(0xFFF0A624), filled = false)
+                } else if (step.kind == RouteStepKind.WALK) {
                     StripPill(text = "步行 ${durationText(step.durationSec)}", colorArgb = WALK_GRAY_COLOR, filled = false)
                 } else {
                     StripPill(
-                        text = step.lineTitle ?: "乘车",
-                        colorArgb = Color(RouteLineColors.colorOf(step.lineTitle)),
+                        // 2026-12-01 下午拍板：同段同上下车候选线合并展示「A/B/C」
+                        text = step.displayLineTitle.ifBlank { "乘车" },
+                        colorArgb = Color(RouteLineColors.colorOf(step.displayLineTitle.ifBlank { "乘车" })),
                         filled = true,
                     )
                 }
@@ -468,7 +472,8 @@ private fun summaryLine(scheme: RouteScheme, mode: TravelMode): String = when (m
         val fare = scheme.steps.mapNotNull { it.fareYuan }.sum().takeIf { it > 0 }
         buildString {
             append("共 $stations 站 · 步行 ${distanceText(walkMeters)}")
-            fare?.let { append(" · $it 元") }
+            // 2026-12-01 P-B：fareYuan 已是分→元（至多 1 位小数）；整数元不带小数点（「2 元」「1.5 元」）
+            fare?.let { append(" · ${if (it % 1.0 == 0.0) it.toInt().toString() else it.toString()} 元") }
         }
     }
     TravelMode.DRIVING -> buildString {
@@ -517,8 +522,13 @@ private fun ChainRows(
                 .clickable { onFocusStep(if (focusStep == i) null else i) }
                 .padding(horizontal = 8.dp, vertical = 6.dp)
             when (step.kind) {
-                RouteStepKind.WALK -> WalkChainRow(rowModifier, step)
-                RouteStepKind.BUS, RouteStepKind.SUBWAY -> VehicleChainRow(rowModifier, step)
+                RouteStepKind.WALK ->
+                    if (step.degraded) DegradedChainRow(rowModifier, step) else WalkChainRow(rowModifier, step)
+                RouteStepKind.BUS, RouteStepKind.SUBWAY -> VehicleChainRow(
+                    rowModifier,
+                    step,
+                    prevIsSubway = i > 0 && scheme.steps[i - 1].kind == RouteStepKind.SUBWAY,
+                )
                 else -> TurnChainRow(rowModifier, i, step)
             }
             Spacer(modifier = Modifier.height(6.dp))
@@ -574,10 +584,48 @@ private fun WalkChainRow(modifier: Modifier, step: RouteStepInfo) {
     }
 }
 
-/** 车段块：上车站 → 线路徽标行（线路色胶囊 + 方向 + 站数 + 时长）→ 下车站。 */
+/** 降级警示行（§3.4，2026-11-26 审计修复轮）：「该段无公交 · 步行替代」短标注 +
+ *  步行距离/时长 + 「或打车前往」（只文字建议，不给价格——taxi_fare 弃用）。 */
 @Composable
-private fun VehicleChainRow(modifier: Modifier, step: RouteStepInfo) {
-    val lineColor = Color(RouteLineColors.colorOf(step.lineTitle))
+private fun DegradedChainRow(modifier: Modifier, step: RouteStepInfo) {
+    Row(modifier = modifier, verticalAlignment = Alignment.CenterVertically) {
+        Box(
+            modifier = Modifier
+                .size(8.dp)
+                .clip(CircleShape)
+                .background(Color(0xFFF0A624)),
+        )
+        Spacer(modifier = Modifier.width(10.dp))
+        Column {
+            Text(
+                text = step.instruction ?: "该段无公交 · 步行替代",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = Color(0xFF9A7A1E),
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = "步行 ${distanceText(step.distanceM)}（${durationText(step.durationSec)}）· 或打车前往",
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+/** 车段块：上车站 → 线路徽标行（线路色胶囊 + 方向 + 站数 + 时长）→ 下车站；
+ *  地铁段另显示进/出站口与「站内换乘」（[prevIsSubway] = 上一步也是地铁）。 */
+@Composable
+private fun VehicleChainRow(modifier: Modifier, step: RouteStepInfo, prevIsSubway: Boolean) {
+    // 2026-12-01 下午拍板：合并候选线「A/B/C」展示；色值跟随展示名保持稳定
+    val shownTitle = step.displayLineTitle.ifBlank { "乘车" }
+    val lineColor = Color(RouteLineColors.colorOf(shownTitle))
+    val hintColor = MaterialTheme.colorScheme.onSurfaceVariant
+    val boardHint = when {
+        !step.boardExit.isNullOrBlank() -> "${step.boardExit} 进站"
+        step.kind == RouteStepKind.SUBWAY && step.boardExit == null && prevIsSubway -> "站内换乘"
+        else -> null
+    }
     Column(modifier = modifier) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(
@@ -593,14 +641,19 @@ private fun VehicleChainRow(modifier: Modifier, step: RouteStepInfo) {
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
             )
+            boardHint?.let {
+                Spacer(modifier = Modifier.width(4.dp))
+                Text(text = it, fontSize = 12.sp, color = hintColor, maxLines = 1)
+            }
         }
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.padding(start = 18.dp, top = 4.dp),
         ) {
             Text(
-                text = step.lineTitle ?: "乘车",
+                text = shownTitle,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = Color.White,
@@ -637,7 +690,12 @@ private fun VehicleChainRow(modifier: Modifier, step: RouteStepInfo) {
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
                 )
+                step.alightExit?.takeIf { it.isNotBlank() }?.let { exit ->
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(text = "$exit 出站", fontSize = 12.sp, color = hintColor, maxLines = 1)
+                }
             }
         }
     }

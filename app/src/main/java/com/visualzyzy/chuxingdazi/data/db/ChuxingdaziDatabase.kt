@@ -6,6 +6,7 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.visualzyzy.chuxingdazi.data.db.dao.CategoryDao
 import com.visualzyzy.chuxingdazi.data.db.dao.ListDao
+import com.visualzyzy.chuxingdazi.data.db.dao.PackingDao
 import com.visualzyzy.chuxingdazi.data.db.dao.PlaceDao
 import com.visualzyzy.chuxingdazi.data.db.dao.PlaceListDao
 import com.visualzyzy.chuxingdazi.data.db.dao.ScheduleDao
@@ -16,6 +17,7 @@ import com.visualzyzy.chuxingdazi.data.db.dao.TripPlaceDao
 import com.visualzyzy.chuxingdazi.data.db.entity.CategoryEntity
 import com.visualzyzy.chuxingdazi.data.db.entity.DistrictEntity
 import com.visualzyzy.chuxingdazi.data.db.entity.ListEntity
+import com.visualzyzy.chuxingdazi.data.db.entity.PackingItemEntity
 import com.visualzyzy.chuxingdazi.data.db.entity.PlaceEntity
 import com.visualzyzy.chuxingdazi.data.db.entity.PlaceListEntity
 import com.visualzyzy.chuxingdazi.data.db.entity.ScheduleEntity
@@ -38,14 +40,16 @@ import com.visualzyzy.chuxingdazi.data.db.entity.TripPlaceEntity
         ScheduleEntity::class,
         TrafficLegCacheEntity::class,
         DistrictEntity::class,
+        PackingItemEntity::class,
     ],
-    version = 9,
+    version = 10,
     exportSchema = true,
 )
 abstract class ChuxingdaziDatabase : RoomDatabase() {
     abstract fun categoryDao(): CategoryDao
     abstract fun districtDao(): DistrictDao
     abstract fun listDao(): ListDao
+    abstract fun packingDao(): PackingDao
     abstract fun placeDao(): PlaceDao
     abstract fun placeListDao(): PlaceListDao
     abstract fun tripDao(): TripDao
@@ -205,6 +209,29 @@ abstract class ChuxingdaziDatabase : RoomDatabase() {
         val MIGRATION_8_9 = object : Migration(8, 9) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE `place` ADD COLUMN `custom_schema` TEXT NOT NULL DEFAULT '[]'")
+            }
+        }
+
+        /**
+         * v10：新增行程物资清单表 packing_item。
+         * 纯新建表：无默认值列（新增行由仓库写 is_done=0）、外键 CASCADE 与 Room 导出 schema 同构。
+         */
+        val MIGRATION_9_10 = object : Migration(9, 10) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `packing_item` (" +
+                        "`id` TEXT NOT NULL, " +
+                        "`trip_id` TEXT NOT NULL, " +
+                        "`name` TEXT NOT NULL, " +
+                        "`is_done` INTEGER NOT NULL, " +
+                        "`sort_order` INTEGER NOT NULL, " +
+                        "`created_at` INTEGER NOT NULL, " +
+                        "`updated_at` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`id`), " +
+                        "FOREIGN KEY(`trip_id`) REFERENCES `trip`(`id`) " +
+                        "ON UPDATE NO ACTION ON DELETE CASCADE)",
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `idx_packing_trip` ON `packing_item` (`trip_id`, `sort_order`)")
             }
         }
     }

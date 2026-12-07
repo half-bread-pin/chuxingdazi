@@ -31,6 +31,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- S31 公交导航：到站横幅触发的视觉+震动提示（无 TTS——用户令） -->
+    <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
 
@@ -111,6 +113,16 @@
              缺项时返回键 finish 途中被 config change relaunch 吞掉——表现为「按返回毫无反应」 -->
         <activity
             android:name=".ui.navi.NavGuideActivity"
+            android:exported="false"
+            android:screenOrientation="portrait"
+            android:configChanges="orientation|screenSize|keyboardHidden|mcc|mnc|locale|touchscreen|keyboard|navigation|uiMode|screenLayout|smallestScreenSize|fontScale|density|layoutDirection"
+            android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen" />
+
+        <!-- S31 公交导航中（2026-11-26 应用内公交导航）：步行段引擎视图 + Compose 浮层
+             （乘车卡/段进度条/站序弹窗/断链卡）。主题/configChanges 与 S12 同口径
+             （SDK 内部 inflate 自有布局 + 引导页 config change 教训，见上注）。 -->
+        <activity
+            android:name=".ui.navi.BusGuideActivity"
             android:exported="false"
             android:screenOrientation="portrait"
             android:configChanges="orientation|screenSize|keyboardHidden|mcc|mnc|locale|touchscreen|keyboard|navigation|uiMode|screenLayout|smallestScreenSize|fontScale|density|layoutDirection"

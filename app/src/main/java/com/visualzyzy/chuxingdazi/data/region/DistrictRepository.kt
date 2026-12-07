@@ -14,6 +14,7 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -65,9 +66,18 @@ class DistrictRepository @Inject constructor(
      */
     suspend fun refreshIfDue() {
         val last = Prefs.districtLastUpdated(appContext).first()
-        if (System.currentTimeMillis() - last >= UPDATE_INTERVAL_MS) {
-            runCatching { refresh() }
-                .onFailure { android.util.Log.w(TAG, "auto refresh failed: ${it.message}") }
+        val due = System.currentTimeMillis() - last >= UPDATE_INTERVAL_MS
+        android.util.Log.d(
+            TAG,
+            "auto refresh check: due=$due fails=${Prefs.districtFailCount(appContext).first()}",
+        )
+        if (!due) return
+        try {
+            refresh()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            android.util.Log.w(TAG, "auto refresh failed: ${e.message}")
         }
     }
 
@@ -88,14 +98,21 @@ class DistrictRepository @Inject constructor(
             val rows = mutableListOf<DistrictEntity>()
             // 1. 顶级省列表（不设 id）
             val provinces = fetchChildren(null)
-                ?: throw IllegalStateException("获取省级行政区失败")
+            if (provinces.isEmpty()) throw IllegalStateException("获取省级行政区失败")
             provinces.forEachIndexed { pIdx, province ->
                 progress.value = Progress(
                     doneNames = provinces.subList(0, pIdx).map { it.fullname },
                     currentName = province.fullname,
                 )
-                // 2. 该省的市级列表
-                val cities = fetchChildren(province.id).orEmpty()
+                // 2. 该省的市级列表；任一省失败即整次失败（不落半套数据、不推进时间戳）
+                val cities = try {
+                    fetchChildren(province.id)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    throw IllegalStateException("获取「${province.fullname}」市级列表失败", e)
+                }
+                if (cities.isEmpty()) throw IllegalStateException("「${province.fullname}」市级列表为空")
                 rows.add(DistrictEntity(province.id, province.fullname, null, pIdx))
                 cities.forEachIndexed { cIdx, city ->
                     if (city.id != province.id) { // 直辖市子级与省同名同 id，跳过防 PK 冲突
@@ -105,12 +122,26 @@ class DistrictRepository @Inject constructor(
             }
             if (rows.isEmpty()) throw IllegalStateException("未获取到任何行政区划数据")
             districtDao.replaceAll(rows)
+            Prefs.setDistrictFailCount(appContext, 0)
             Prefs.setDistrictLastUpdated(appContext, System.currentTimeMillis())
             progress.value = null
             justFinished.value = true
             android.util.Log.i(TAG, "refresh done: ${rows.size} rows")
             true
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            // 用户中途退出导致协程取消：不算失败、不计数、不推进时间戳
+            throw e
         } catch (e: Exception) {
+            val outcome = nextDistrictFailure(
+                runCatching { Prefs.districtFailCount(appContext).first() }.getOrDefault(0),
+                MAX_DISTRICT_FAILS,
+            )
+            runCatching { Prefs.setDistrictFailCount(appContext, outcome.count) }
+            if (outcome.pauseAuto) {
+                // 连续失败达到上限：按成功口径推进时间戳（本轮放弃），两个月后重新获得重试次数
+                runCatching { Prefs.setDistrictLastUpdated(appContext, System.currentTimeMillis()) }
+                android.util.Log.w(TAG, "refresh paused after $MAX_DISTRICT_FAILS consecutive failures")
+            }
             progress.value = null
             lastError.value = e.message ?: "网络异常"
             android.util.Log.w(TAG, "refresh failed: ${e.message}")
@@ -125,14 +156,14 @@ class DistrictRepository @Inject constructor(
         justFinished.value = false
     }
 
-    /** 一次 getDistrictChildren 请求；失败/空结果返回 null。
+    /** 一次 getDistrictChildren 请求：成功照实返回（可能为空），失败/未发出抛异常。
      *  决策 #115：个人开发者 key 的 WebService 并发额度 = 5 次/秒（官方配额页
      *  lbs.qq.com/dev/console/quotaImprove），34 个省级子列表请求零间隔连发会触发限流
      *  （2026-11-18 实测前 4 省成功、其后全部被拒被 orEmpty 静默跳过）——
      *  每次请求前强制间隔 400ms ≈ 2.5 QPS，留安全余量。 */
-    private suspend fun fetchChildren(parentId: Int?): List<DistrictResultObject.DistrictResult>? {
+    private suspend fun fetchChildren(parentId: Int?): List<DistrictResultObject.DistrictResult> {
         delay(REQUEST_INTERVAL_MS)
-        val key = TencentSdk.currentKey ?: return null
+        val key = TencentSdk.currentKey ?: throw IllegalStateException("尚未配置地图密钥")
         // 决策 #114：3 参构造器，key 必须落 apiKey 位（2 参构造器 key 进 secretKey 位不进请求）
         val searcher = TencentSearch(appContext, key, null)
         return suspendCancellableCoroutine { cont ->
@@ -143,20 +174,24 @@ class DistrictRepository @Inject constructor(
                     object : HttpResponseListener<BaseObject> {
                         override fun onSuccess(statusCode: Int, obj: BaseObject?) {
                             val list = (obj as? DistrictResultObject)?.result?.firstOrNull().orEmpty()
-                            if (cont.isActive) {
-                                cont.resume(if (list.isEmpty()) null else list)
-                            }
+                            if (cont.isActive) cont.resume(list)
                         }
 
                         override fun onFailure(statusCode: Int, msg: String?, throwable: Throwable?) {
                             if (cont.isActive) {
-                                cont.resume(null)
+                                cont.resumeWithException(
+                                    java.io.IOException(
+                                        msg?.takeIf { it.isNotBlank() } ?: "网络请求失败（$statusCode）",
+                                    ),
+                                )
                             }
                         }
                     },
                 )
             }.isSuccess
-            if (!launched && cont.isActive) cont.resume(null)
+            if (!launched && cont.isActive) {
+                cont.resumeWithException(IllegalStateException("请求未能发出"))
+            }
             cont.invokeOnCancellation { runCatching { searcher.cancelAll() } }
         }
     }
@@ -167,5 +202,16 @@ class DistrictRepository @Inject constructor(
         const val UPDATE_INTERVAL_MS = 60L * 24 * 60 * 60 * 1000
         /** 相邻 getDistrictChildren 请求间隔（决策 #115：官方并发额度 5 次/秒，取 2.5 QPS 余量）。 */
         const val REQUEST_INTERVAL_MS = 400L
+        /** 连续失败上限：达到即本轮放弃自动重试（时间戳前移），60 天到期后重新获得次数。 */
+        const val MAX_DISTRICT_FAILS = 5
     }
+}
+
+/** 一次更新失败后的连续失败计数结果。 */
+internal data class DistrictFailureOutcome(val count: Int, val pauseAuto: Boolean)
+
+/** current = 失败前的连续失败次数；返回本次失败后的计数与是否本轮放弃（负数按 0 处理）。 */
+internal fun nextDistrictFailure(current: Int, max: Int = 5): DistrictFailureOutcome {
+    val next = current.coerceAtLeast(0) + 1
+    return if (next >= max) DistrictFailureOutcome(0, true) else DistrictFailureOutcome(next, false)
 }

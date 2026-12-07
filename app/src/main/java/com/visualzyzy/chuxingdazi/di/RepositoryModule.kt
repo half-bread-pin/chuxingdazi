@@ -4,6 +4,8 @@ import com.visualzyzy.chuxingdazi.data.repo.CategoryRepository
 import com.visualzyzy.chuxingdazi.data.repo.CategoryRepositoryImpl
 import com.visualzyzy.chuxingdazi.data.repo.ListRepository
 import com.visualzyzy.chuxingdazi.data.repo.ListRepositoryImpl
+import com.visualzyzy.chuxingdazi.data.repo.PackingRepository
+import com.visualzyzy.chuxingdazi.data.repo.PackingRepositoryImpl
 import com.visualzyzy.chuxingdazi.data.repo.PlaceRepository
 import com.visualzyzy.chuxingdazi.data.repo.PlaceRepositoryImpl
 import com.visualzyzy.chuxingdazi.data.repo.TripRepository
@@ -33,4 +35,8 @@ abstract class RepositoryModule {
     @Binds
     @Singleton
     abstract fun bindTripRepository(impl: TripRepositoryImpl): TripRepository
+
+    @Binds
+    @Singleton
+    abstract fun bindPackingRepository(impl: PackingRepositoryImpl): PackingRepository
 }

@@ -13,11 +13,13 @@ import com.visualzyzy.chuxingdazi.data.db.entity.TrafficLegCacheEntity
 import com.visualzyzy.chuxingdazi.data.db.dao.TrafficLegDao
 import com.visualzyzy.chuxingdazi.data.db.entity.TripEntity
 import com.visualzyzy.chuxingdazi.data.repo.CategoryRepository
+import com.visualzyzy.chuxingdazi.data.repo.PackingRepository
 import com.visualzyzy.chuxingdazi.data.repo.PlaceRepository
 import com.visualzyzy.chuxingdazi.data.repo.TripRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import java.time.LocalDate
 import javax.inject.Inject
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -38,6 +40,7 @@ class TripTimelineViewModel @Inject constructor(
     private val placeRepository: PlaceRepository,
     private val trafficLegDao: TrafficLegDao,
     categoryRepository: CategoryRepository,
+    private val packingRepository: PackingRepository,
     @dagger.hilt.android.qualifiers.ApplicationContext private val appContext: android.content.Context,
 ) : ViewModel() {
 
@@ -53,6 +56,10 @@ class TripTimelineViewModel @Inject constructor(
     val categoriesById: StateFlow<Map<String, CategoryEntity>> = categoryRepository.observeAll()
         .map { list -> list.associateBy { it.id } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+
+    /** S14 顶栏物资清单入口计数（响应式 Room Flow，清单页写入后返回即最新）。 */
+    fun packingCountFlow(tripId: String): Flow<com.visualzyzy.chuxingdazi.data.db.dao.PackingCountRow> =
+        packingRepository.observeCount(tripId)
 
     // ---------- P7 交通腿（用户点击计算，结果缓存于 traffic_leg_cache） ----------
 

@@ -518,6 +518,28 @@ class MainActivity : ComponentActivity() {
                                     "s10_route?fromTripId=$tripId&date=$date&originFromSchedule=$originFromSchedule",
                                 )
                             },
+                            onOpenPacking = { id ->
+                                navController.navigate("$ROUTE_TRAVEL_SUPPLIES?tripId=$id") {
+                                    launchSingleTop = true
+                                }
+                            },
+                            onNavigateToPlace = { placeId ->
+                                navController.navigate("s10_route?destPlaceId=$placeId")
+                            },
+                        )
+                    }
+                    // S32 物资清单：S14 右上角入口进入，返回 = pop 回 S14
+                    composable(
+                        route = "$ROUTE_TRAVEL_SUPPLIES?tripId={tripId}",
+                        arguments = listOf(
+                            androidx.navigation.navArgument("tripId") {
+                                type = androidx.navigation.NavType.StringType
+                                defaultValue = ""
+                            },
+                        ),
+                    ) {
+                        com.visualzyzy.chuxingdazi.ui.packing.PackingListScreen(
+                            onClose = { navController.popBackStack() },
                         )
                     }
                     // M9 路线：S10 路线规划 / S11 选择途经点 / S26 行程地图
@@ -659,6 +681,8 @@ class MainActivity : ComponentActivity() {
         const val ROUTE_NEW_TRIP = "s24_new_trip"
         const val ROUTE_ROUTE = "s10_route"
         const val ROUTE_PREVIEW = "route_preview"
+        // S32 物资清单：路由名不带 S 前缀，与 route_preview 同类
+        const val ROUTE_TRAVEL_SUPPLIES = "travel_supplies_list"
         const val ROUTE_WAYPOINTS = "s11_waypoints"
         const val ROUTE_SETTINGS = "s13_settings"
         // 第九轮（2026-11-08）：S27/S29 路由更名（s27_lists → s27_lists_management，s29_markers → s29_markers_management）

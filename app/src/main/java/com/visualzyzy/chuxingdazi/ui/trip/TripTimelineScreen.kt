@@ -63,6 +63,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
@@ -73,6 +74,8 @@ import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -86,11 +89,18 @@ import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.visualzyzy.chuxingdazi.data.tencent.TravelMode
+import com.visualzyzy.chuxingdazi.R
 import com.visualzyzy.chuxingdazi.data.db.dao.ScheduleWithPlaceRow
 import com.visualzyzy.chuxingdazi.data.db.entity.CategoryEntity
 import com.visualzyzy.chuxingdazi.data.db.entity.PlaceEntity
 import com.visualzyzy.chuxingdazi.data.db.entity.TrafficLegCacheEntity
 import com.visualzyzy.chuxingdazi.ui.theme.Primary
+import com.visualzyzy.chuxingdazi.ui.theme.schedCardBg
+import com.visualzyzy.chuxingdazi.ui.theme.schedCardBorder
+import com.visualzyzy.chuxingdazi.ui.theme.schedCardSub
+import com.visualzyzy.chuxingdazi.ui.theme.schedCardTitle
+import com.visualzyzy.chuxingdazi.ui.theme.schedTagBg
+import com.visualzyzy.chuxingdazi.ui.theme.schedTagText
 import java.time.LocalDate
 import java.time.LocalTime
 import kotlin.math.roundToInt
@@ -106,9 +116,15 @@ fun TripTimelineScreen(
     onClose: () -> Unit,
     onOpenTripMap: (tripId: String) -> Unit = {},
     onWalkThisDay: (tripId: String, date: String, originFromSchedule: Boolean) -> Unit = { _, _, _ -> },
+    onOpenPacking: (tripId: String) -> Unit = {},
+    // S15「到这里去」：跳路线规划并把终点预置为该点位（与 S07「导航前往」同链路）。
+    onNavigateToPlace: (placeId: String) -> Unit = {},
 ) {
     val viewModel: TripTimelineViewModel = hiltViewModel()
     LaunchedEffect(tripId) { viewModel.load(tripId) }
+
+    val packingCount by remember(tripId) { viewModel.packingCountFlow(tripId) }
+        .collectAsStateWithLifecycle(initialValue = com.visualzyzy.chuxingdazi.data.db.dao.PackingCountRow(0, 0))
 
     val trip by viewModel.trip.collectAsStateWithLifecycle()
     val schedules by viewModel.schedules.collectAsStateWithLifecycle()
@@ -305,23 +321,72 @@ fun TripTimelineScreen(
                         modifier = Modifier.clickable { showDateRangePicker = true },
                     )
                 }
-                Text(
-                    text = "在地图上显示", // P26（2026-11-02）：原「地图」
-                    fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.primary,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier
-                        .combinedClickable(onClick = {
-                            // 第九轮：还没有任何时间安排时不再跳转地图，只弹 3 秒提示
-                            // 第十三轮：文本改「行程无安排」，期间全屏拦截触摸
-                            if (schedules.isEmpty()) {
-                                blockTip = "行程无安排"
-                            } else {
-                                onOpenTripMap(tripId)
+                Column(horizontalAlignment = Alignment.End) {
+                    Text(
+                        text = "在地图上显示", // P26（2026-11-02）：原「地图」
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier
+                            .combinedClickable(onClick = {
+                                // 第九轮：还没有任何时间安排时不再跳转地图，只弹 3 秒提示
+                                // 第十三轮：文本改「行程无安排」，期间全屏拦截触摸
+                                if (schedules.isEmpty()) {
+                                    blockTip = "行程无安排"
+                                } else {
+                                    onOpenTripMap(tripId)
+                                }
+                            })
+                            .padding(horizontal = 6.dp, vertical = 8.dp),
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    // 物资清单入口：点击区贴合视觉 chip（约 26dp），不再用 heightIn 额外撑高顶栏。
+                    // 语义合并子节点，避免读屏把「物资清单」「4/8」重复播报。
+                    Box(
+                        contentAlignment = Alignment.CenterEnd,
+                        modifier = Modifier
+                            .combinedClickable(onClick = { onOpenPacking(tripId) })
+                            .semantics(mergeDescendants = true) {
+                                contentDescription = "打开物资清单，已确认 ${packingCount.done} 项，共 ${packingCount.total} 项"
                             }
-                        })
-                        .padding(horizontal = 6.dp, vertical = 8.dp),
-                )
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(MaterialTheme.colorScheme.primaryContainer)
+                                .padding(horizontal = 8.dp, vertical = 5.dp),
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_packing_luggage),
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "物资清单",
+                                fontSize = 11.sp,
+                                lineHeight = 15.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                maxLines = 1,
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "${packingCount.done}/${packingCount.total}",
+                                fontSize = 9.sp,
+                                lineHeight = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(MaterialTheme.colorScheme.surface)
+                                    .padding(horizontal = 5.dp, vertical = 1.dp),
+                            )
+                        }
+                    }
+                }
             }
 
             // 日期胶囊行（§6 S14/S17）：≤7 天一行日期胶囊横滚；>7 天折叠为周胶囊 + 展开视口所在周。
@@ -342,46 +407,18 @@ fun TripTimelineScreen(
                         val firstDay = w * 7
                         val lastDay = minOf(firstDay + 6, dayCount - 1)
                         val selected = viewportDay / 7 == w
-                            // 第十六轮：该周内有安排 → 标记；2026-11-23 #11：小圆点改「有安排」文字
-                            //（小点语义不明，用户定调换文字；选中态琥珀、未选中主色）
-                            val weekHasSchedule = (firstDay..lastDay).any { it in scheduledDayOffsets }
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                modifier = Modifier
-                                    .background(
-                                        if (selected) Primary else MaterialTheme.colorScheme.surfaceVariant,
-                                        RoundedCornerShape(12.dp),
-                                    )
-                                    .combinedClickable(onClick = {
-                                        expandedWeek = w
-                                        scrollToDay(firstDay, animated = false)
-                                    })
-                                    .padding(horizontal = 14.dp, vertical = 6.dp),
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        text = "第${w + 1}周",
-                                        fontSize = 11.5.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = if (selected) Color.White else MaterialTheme.colorScheme.onSurface,
-                                    )
-                                    if (weekHasSchedule) {
-                                        Spacer(modifier = Modifier.width(4.dp))
-                                        Text(
-                                            text = "有安排",
-                                            fontSize = 8.sp,
-                                            lineHeight = 10.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = if (selected) Color(0xFFFFD54F) else Primary,
-                                        )
-                                    }
-                                }
-                            Text(
-                                text = "${TripTime.dateText(tripStart.plusDays(firstDay.toLong()))}–${TripTime.dateText(tripStart.plusDays(lastDay.toLong()))}",
-                                fontSize = 9.sp,
-                                color = if (selected) Color.White.copy(alpha = 0.85f) else MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
+                        // 第十六轮：该周内有安排 → 标记；2026-11-23 #11：小圆点改「有安排」文字
+                        val weekHasSchedule = (firstDay..lastDay).any { it in scheduledDayOffsets }
+                        WeekCard(
+                            title = "第${w + 1}周",
+                            dateRange = "${TripTime.dateText(tripStart.plusDays(firstDay.toLong()))}–${TripTime.dateText(tripStart.plusDays(lastDay.toLong()))}",
+                            selected = selected,
+                            hasSchedule = weekHasSchedule,
+                            onClick = {
+                                expandedWeek = w
+                                scrollToDay(firstDay, animated = false)
+                            },
+                        )
                     }
                 }
                 // 展开行：视口所在周每天的日胶囊（点击滚到那天）
@@ -866,6 +903,10 @@ fun TripTimelineScreen(
                     duplicateTarget = row
                     editTarget = null
                 },
+                onGoHere = {
+                    editTarget = null
+                    onNavigateToPlace(row.schedule.placeId)
+                },
                 onClose = { editTarget = null },
                 // 2026-11-23 #9：编辑模式日期胶囊 = 该点位已有各段，点选切换编辑目标段
                 onSwitchSegment = { segRow ->
@@ -1076,7 +1117,7 @@ fun TripTimelineScreen(
     }
 }
 
-private fun tripDateRangeText(startDate: String?, endDate: String?): String {
+internal fun tripDateRangeText(startDate: String?, endDate: String?): String {
     val s = TripTime.parse(startDate)
     val e = TripTime.parse(endDate)
     return when {
@@ -1596,8 +1637,52 @@ private fun WalkOptionRow(title: String, subtitle: String, onClick: () -> Unit) 
     }
 }
 
-/** 日期胶囊（§6 S14）：46dp 圆角，视口那天高亮，点击滚到那天；第十六轮起标有安排的天。
- *  2026-11-23 #11：小圆点改「有安排」文字（周X Row 下方第三行；无安排的天不渲染、自然矮一截）。 */
+/** 周卡（108×60dp）：标题 + 标签同排行高 20，日期范围副行 18；未选中 1dp 描边，选中实底。 */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun WeekCard(
+    title: String,
+    dateRange: String,
+    selected: Boolean,
+    hasSchedule: Boolean,
+    onClick: () -> Unit,
+) {
+    // 不能读 isSystemInDarkTheme()：App 内「软件显示配色」可独立于系统覆盖，直接问当前主题
+    val dark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
+    val bg = if (selected) Primary else schedCardBg(dark)
+    val border = schedCardBorder(dark)
+    val titleColor = if (selected) Color.White else schedCardTitle(dark)
+    val subColor = if (selected) Color(0xFFD8EDEA) else schedCardSub(dark)
+    Box(
+        Modifier
+            .size(108.dp, 60.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(bg)
+            .then(if (!selected) Modifier.border(1.dp, border, RoundedCornerShape(10.dp)) else Modifier)
+            .combinedClickable(onClick = onClick)
+            .padding(start = 8.dp, end = 8.dp, top = 8.dp, bottom = 10.dp),
+    ) {
+        Column(Modifier.fillMaxWidth()) {
+            Row(Modifier.fillMaxWidth().height(20.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = title,
+                    fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold,
+                    color = titleColor,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (hasSchedule) {
+                    Spacer(Modifier.width(4.dp))
+                    ScheduleTag(text = "有安排", selected = selected, dark = dark)
+                }
+            }
+            Spacer(Modifier.height(4.dp))
+            Text(text = dateRange, fontSize = 11.sp, lineHeight = 18.sp, color = subColor)
+        }
+    }
+}
+
+/** 日卡（48×68dp）：日期 20 / 星期 16 / 标签 18，竖向内边距 6+4，无安排用 18dp 空位顶住卡高。 */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun DayPill(
@@ -1606,37 +1691,50 @@ private fun DayPill(
     hasSchedule: Boolean = false,
     onClick: () -> Unit,
 ) {
-    Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
-        modifier = Modifier
-            .width(46.dp)
-            .background(
-                if (selected) Primary else MaterialTheme.colorScheme.surfaceVariant,
-                RoundedCornerShape(12.dp),
-            )
+    // 不能读 isSystemInDarkTheme()：App 内「软件显示配色」可独立于系统覆盖，直接问当前主题
+    val dark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
+    val bg = if (selected) Primary else schedCardBg(dark)
+    val border = schedCardBorder(dark)
+    val titleColor = if (selected) Color.White else schedCardTitle(dark)
+    val subColor = if (selected) Color(0xFFD8EDEA) else schedCardSub(dark)
+    Box(
+        Modifier
+            .size(48.dp, 68.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(bg)
+            .then(if (!selected) Modifier.border(1.dp, border, RoundedCornerShape(10.dp)) else Modifier)
             .combinedClickable(onClick = onClick)
-            .padding(vertical = 6.dp),
+            .padding(start = 2.dp, end = 2.dp, top = 6.dp, bottom = 4.dp),
+    ) {
+        Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(
+                text = TripTime.dateText(date),
+                fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold,
+                color = titleColor,
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(text = TripTime.weekdayText(date), fontSize = 11.sp, lineHeight = 16.sp, color = subColor)
+            Spacer(Modifier.height(2.dp))
+            if (hasSchedule) ScheduleTag(text = "有安排", selected = selected, dark = dark)
+            else Spacer(Modifier.height(18.dp))
+        }
+    }
+}
+
+/** 「有安排」标签（44×18dp）：选中 16% 白底白字，未选中浅底主色字。 */
+@Composable
+private fun ScheduleTag(text: String, selected: Boolean, dark: Boolean) {
+    Box(
+        Modifier
+            .size(44.dp, 18.dp)
+            .background(if (selected) Color(0x29FFFFFF) else schedTagBg(dark), RoundedCornerShape(5.dp)),
+        contentAlignment = Alignment.Center,
     ) {
         Text(
-            text = TripTime.dateText(date),
-            fontSize = 11.5.sp,
-            fontWeight = FontWeight.Bold,
-            color = if (selected) Color.White else MaterialTheme.colorScheme.onSurface,
+            text = text,
+            fontSize = 11.sp, lineHeight = 14.sp, fontWeight = FontWeight.Medium,
+            color = if (selected) Color.White else schedTagText(dark),
         )
-        Text(
-            text = TripTime.weekdayText(date),
-            fontSize = 9.sp,
-            color = if (selected) Color.White.copy(alpha = 0.85f) else MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        if (hasSchedule) {
-            Text(
-                text = "有安排",
-                fontSize = 8.sp,
-                lineHeight = 10.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = if (selected) Color(0xFFFFD54F) else Primary,
-            )
-        }
     }
 }
 

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- S31 乘车段用户位置标：蓝芯 + 白描边圆点（v1 固定朝向，不随 bearing 旋转）。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:pathData="M12,1 A11,11 0 1,1 11.999,1 Z"
+        android:fillColor="#FFFFFFFF" />
+    <path
+        android:pathData="M12,3.5 A8.5,8.5 0 1,1 11.999,3.5 Z"
+        android:fillColor="#FF1485EE" />
+</vector>

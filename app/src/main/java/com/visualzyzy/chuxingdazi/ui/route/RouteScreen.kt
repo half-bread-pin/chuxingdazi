@@ -104,6 +104,8 @@ fun RouteScreen(
     var showNaviSheet by remember { mutableStateOf(false) }
     var showNaviNotice by remember { mutableStateOf(false) }
     var pendingJumpApp by remember { mutableStateOf<com.visualzyzy.chuxingdazi.ui.navi.ExternalApp?>(null) }
+    // S31 断链场景 A 预检（2026-11-26）：公交方案带算不出公交的段 → 进页前确认
+    var pendingTransitBreak by remember { mutableStateOf<List<Int>?>(null) }
     var s20Seen by remember { mutableStateOf(true) }
     // S16 跳转丢途经点确认框「不再提示」：true = 有途经点跳转不再弹确认
     var viaDropAck by remember { mutableStateOf(false) }
@@ -150,79 +152,96 @@ fun RouteScreen(
     // 2026-11-21 方案 A 落地（#20 收口）：全 App 改用导航包内置地图库（官方形态）→
     // 步行/骑行走导航 SDK 自建地图、native 0x58 崩溃根因链消除（真机验证，见
     // docs/导航SDK自建地图-MapView共存备选方案.md §九）→ 应用内导航恢复**驾车/步行/
-    // 骑行**；公交无导航器（官方无 NavigatorBus）仍拦；步行/骑行官方算路无途经点参数，
-    // 有途经点时拦并说明。
+    // 骑行**。2026-11-26 α 方案落地：步行/骑行算路同样带途经点（11-25 真机定案，
+    // App 上限 15 个）。2026-11-26 S31 应用内公交导航落地：公交不再拦截——
+    // 不走 NaviSdk.routePlanToNavi（公交无引擎算路），段数据来自 RoutePlanner 方案
+    // 直传 BusGuideActivity（Compose 浮层 = 步行引擎真引导 + 乘车卡编排）。
+    val launchBusGuide: () -> Unit = {
+        val scheme = schemes.getOrNull(selectedScheme)
+        val o = origin
+        val d = destination
+        if (scheme == null || o == null || d == null) {
+            android.widget.Toast.makeText(context, "请先确认路线", android.widget.Toast.LENGTH_SHORT).show()
+        } else {
+            com.visualzyzy.chuxingdazi.ui.navi.BusGuideActivity.pending =
+                com.visualzyzy.chuxingdazi.data.navi.PendingBusGuide(
+                    scheme = scheme,
+                    originName = o.name,
+                    dest = com.visualzyzy.chuxingdazi.data.navi.NodeLite(d.name, d.lat, d.lng),
+                    waypoints = wayStops.map {
+                        com.visualzyzy.chuxingdazi.data.navi.NodeLite(it.name, it.lat, it.lng)
+                    },
+                )
+            context.startActivity(
+                android.content.Intent(context, com.visualzyzy.chuxingdazi.ui.navi.BusGuideActivity::class.java)
+                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+        }
+    }
     val launchInAppNavi: () -> Unit = navGuard@{
-        if (mode == com.visualzyzy.chuxingdazi.data.tencent.TravelMode.TRANSIT) {
-            android.widget.Toast.makeText(
-                context,
-                "应用内导航暂不支持公交，请选择地图 App 跳转",
-                android.widget.Toast.LENGTH_LONG,
-            ).show()
-            return@navGuard
-        }
-        if (mode != com.visualzyzy.chuxingdazi.data.tencent.TravelMode.DRIVING && wayStops.isNotEmpty()) {
-            android.widget.Toast.makeText(
-                context,
-                "步行/骑行导航不支持途经点，请移除途经点或改用地图 App",
-                android.widget.Toast.LENGTH_LONG,
-            ).show()
-            return@navGuard
-        }
         val o = origin
         val d = destination
         if (o == null || d == null) {
             android.widget.Toast.makeText(context, "请先设置起终点", android.widget.Toast.LENGTH_SHORT).show()
-        } else {
-            val fineGranted = androidx.core.content.ContextCompat.checkSelfPermission(
-                context,
-                android.Manifest.permission.ACCESS_FINE_LOCATION,
-            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
-            if (!fineGranted) {
-                android.widget.Toast.makeText(context, "导航需要定位权限，请先授权定位", android.widget.Toast.LENGTH_LONG).show()
-            } else {
-                // 遗留 #16（2026-11-18）：选「应用内导航」即刻预热系统 TTS 引擎——引擎 init
-                // 与算路（等 GPS fix 实测 ~9s）并行跑，引导开始播首条时通常已就绪；未就绪的
-                // 播报也有 SystemTtsBridge 的待播队列兜底补播。（2026-11-21：预热条件改
-                // 非公交即预热——步行/骑行引导同样播报。）
-                com.visualzyzy.chuxingdazi.data.navi.SystemTtsBridge.preheat(context)
-                // 2026-11-16（-5）：首次算路要等引擎拿到 GPS fix 才回包（-4 日志实测 9 秒），
-                // 无反馈的空窗被用户当成「卡顿/没反应」——点击即给提示
-                android.widget.Toast.makeText(
-                    context,
-                    "正在获取定位并规划导航路线，请稍候…",
-                    android.widget.Toast.LENGTH_LONG,
-                ).show()
-                // 2026-11-17 腾讯版：算路走 navix searchRoute（请求内部串行），成功记录
-                // pendingRouteId，NavGuideActivity bindView 后 startNavigation。
-                // （2026-11-20 深夜页内算路实验已回退：序列与 non-motor tick 崩溃无关——
-                // 六连二分排除；且页内序列下驾车引导 UI 不渲染=新回归，恢复跨页形态。）
-                com.visualzyzy.chuxingdazi.data.navi.NaviSdk.ensureInit(
-                    context,
-                    onReady = {
-                        com.visualzyzy.chuxingdazi.data.navi.NaviSdk.routePlanToNavi(
-                            context = context,
-                            start = Pair(o.lat, o.lng),
-                            via = wayStops.map { Pair(it.lat, it.lng) },
-                            end = Pair(d.lat, d.lng),
-                            travelMode = mode,
-                        ) { ok, err ->
-                            if (ok) {
-                                context.startActivity(
-                                    android.content.Intent(context, com.visualzyzy.chuxingdazi.ui.navi.NavGuideActivity::class.java)
-                                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
-                                )
-                            } else {
-                                android.widget.Toast.makeText(context, err ?: "算路失败", android.widget.Toast.LENGTH_SHORT).show()
-                            }
-                        }
-                    },
-                    onFail = { msg ->
-                        android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show()
-                    },
-                )
-            }
+            return@navGuard
         }
+        val fineGranted = androidx.core.content.ContextCompat.checkSelfPermission(
+            context,
+            android.Manifest.permission.ACCESS_FINE_LOCATION,
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (!fineGranted) {
+            android.widget.Toast.makeText(context, "导航需要定位权限，请先授权定位", android.widget.Toast.LENGTH_LONG).show()
+            return@navGuard
+        }
+        // 遗留 #16（2026-11-18）：选「应用内导航」即刻预热系统 TTS 引擎——引擎 init
+        // 与算路（等 GPS fix 实测 ~9s）并行跑，引导开始播首条时通常已就绪；未就绪的
+        // 播报也有 SystemTtsBridge 的待播队列兜底补播。S31 步行段引擎播报同样走系统 TTS。
+        com.visualzyzy.chuxingdazi.data.navi.SystemTtsBridge.preheat(context)
+        if (mode == com.visualzyzy.chuxingdazi.data.tencent.TravelMode.TRANSIT) {
+            // S31 断链场景 A 预检（§3.4）：带算不出公交的段 → 进页前确认「仍要出发/取消」
+            val scheme = schemes.getOrNull(selectedScheme)
+            if (scheme != null && scheme.transitLegFailures.isNotEmpty()) {
+                pendingTransitBreak = scheme.transitLegFailures
+            } else {
+                launchBusGuide()
+            }
+            return@navGuard
+        }
+        // 2026-11-16（-5）：首次算路要等引擎拿到 GPS fix 才回包（-4 日志实测 9 秒），
+        // 无反馈的空窗被用户当成「卡顿/没反应」——点击即给提示
+        android.widget.Toast.makeText(
+            context,
+            "正在获取定位并规划导航路线，请稍候…",
+            android.widget.Toast.LENGTH_LONG,
+        ).show()
+        // 2026-11-17 腾讯版：算路走 navix searchRoute（请求内部串行），成功记录
+        // pendingRouteId，NavGuideActivity bindView 后 startNavigation。
+        // （2026-11-20 深夜页内算路实验已回退：序列与 non-motor tick 崩溃无关——
+        // 六连二分排除；且页内序列下驾车引导 UI 不渲染=新回归，恢复跨页形态。）
+        com.visualzyzy.chuxingdazi.data.navi.NaviSdk.ensureInit(
+            context,
+            onReady = {
+                com.visualzyzy.chuxingdazi.data.navi.NaviSdk.routePlanToNavi(
+                    context = context,
+                    start = Pair(o.lat, o.lng),
+                    via = wayStops.map { Pair(it.lat, it.lng) },
+                    end = Pair(d.lat, d.lng),
+                    travelMode = mode,
+                ) { ok, err ->
+                    if (ok) {
+                        context.startActivity(
+                            android.content.Intent(context, com.visualzyzy.chuxingdazi.ui.navi.NavGuideActivity::class.java)
+                                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
+                        )
+                    } else {
+                        android.widget.Toast.makeText(context, err ?: "算路失败", android.widget.Toast.LENGTH_SHORT).show()
+                    }
+                }
+            },
+            onFail = { msg ->
+                android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show()
+            },
+        )
     }
 
     val distanceLabel = schemes.getOrNull(selectedScheme)?.let { distanceText(it.distanceM) } ?: ""
@@ -257,6 +276,20 @@ fun RouteScreen(
         if (scheme != null && scheme.points.size >= 2) {
             val alpha = if (phase == RouteViewModel.Phase.PENDING && staleLine) 32 else 100
             map.showRoute(scheme.points, ROUTE_LINE_COLOR, alpha)
+            // S10 同步口径（§3.4 警示段，2026-11-26 审计修复轮）：公交方案含降级段 →
+            // 降级段起点画断点标记（画线保持全线形态不动——S10 四方式统一实线为既有设计）
+            if (mode == TravelMode.TRANSIT) {
+                scheme.steps.forEach { st ->
+                    if (st.degraded && st.points.isNotEmpty()) {
+                        map.addNodeMarker(
+                            st.points.first().latitude,
+                            st.points.first().longitude,
+                            RouteMapController.breakPointIcon(),
+                            -3,
+                        )
+                    }
+                }
+            }
         }
         origin?.let { map.addNodeMarker(it.lat, it.lng, RouteMapController.originDot(context), -1) }
         wayStops.forEachIndexed { i, stop ->
@@ -267,11 +300,15 @@ fun RouteScreen(
         }
         destination?.let { map.addNodeMarker(it.lat, it.lng, RouteMapController.destinationDot(context), -2) }
         if (!viewModel.mapInitDone && destination != null) {
-            // 首次出现终点（点位详情「导航前往」/用户选终点）→ 让起终点同框
+            // 首次出现终点：两点及以上按包围盒适配；单点没有可适配的范围，固定 16 级街道视角
             viewModel.mapInitDone = true
             val pts = listOfNotNull(origin, *wayStops.toTypedArray(), destination)
                 .map { LatLng(it.lat, it.lng) }
-            if (pts.isNotEmpty()) map.fitTo(pts, 140)
+            if (pts.size >= 2) {
+                map.fitTo(pts, 140)
+            } else if (pts.size == 1) {
+                map.moveTo(pts[0].latitude, pts[0].longitude, 16f)
+            }
         }
         if (scheme != null && !viewModel.schemeFitted) {
             viewModel.schemeFitted = true
@@ -465,7 +502,7 @@ fun RouteScreen(
                     var dragOffsetY by remember { mutableStateOf(0f) }
                     Column(
                         modifier = Modifier
-                            .heightIn(max = with(LocalDensity.current) { (46 * 3).dp })
+                            .heightIn(max = with(LocalDensity.current) { (46 * 5).dp })
                             .verticalScroll(rememberScrollState()),
                     ) {
                         wayStops.forEachIndexed { index, stop ->
@@ -720,8 +757,19 @@ fun RouteScreen(
                                 )
                             }
                             Column(modifier = Modifier.align(Alignment.CenterStart)) {
+                                // 2026-12-01 下午拍板（修订）：方案 = 服务端路线（可多段），
+                                // 方块主行显示方案内首条乘车段的合并候选线名（如「639路东线/827/847/866」，
+                                // 超长省略号截断），时长挪副行；驾车/步行/骑行方块文案零改动
+                                val isTransit = mode == TravelMode.TRANSIT
                                 Text(
-                                    text = "约 ${durationText(s.durationSec)}",
+                                    text = if (isTransit) {
+                                        s.steps.firstOrNull {
+                                            it.kind == com.visualzyzy.chuxingdazi.data.tencent.RouteStepKind.BUS ||
+                                                it.kind == com.visualzyzy.chuxingdazi.data.tencent.RouteStepKind.SUBWAY
+                                        }?.displayLineTitle?.takeIf { it.isNotBlank() } ?: "公交"
+                                    } else {
+                                        "约 ${durationText(s.durationSec)}"
+                                    },
                                     fontSize = 12.5.sp,
                                     fontWeight = FontWeight.Bold,
                                     maxLines = 1,
@@ -730,6 +778,7 @@ fun RouteScreen(
                                 Spacer(modifier = Modifier.height(3.dp))
                                 Text(
                                     text = buildString {
+                                        if (isTransit) append("约 ${durationText(s.durationSec)} · ")
                                         append(distanceText(s.distanceM))
                                         s.lightNum?.let { append(" · $it 个红绿灯") }
                                     },
@@ -884,12 +933,12 @@ fun RouteScreen(
         }
 
         // 跳转丢途经点二次确认（§6 S16）
-        // 2026-11-20：驾车（应用内导航可带途经点）才显示「改用应用内导航」；步行/骑行的
-        // 应用内导航同样不带途经点，弹窗只确认丢失、不给假出口
+        // 2026-11-26 α 方案落地后步行/骑行应用内导航可带途经点；2026-11-26 S31 落地后
+        // 公交同样可带（分段拼接）→ 四方式均为真出口，inAppAvailable 恒 true
         pendingJumpApp?.let { app ->
             com.visualzyzy.chuxingdazi.ui.navi.ViaDropConfirmDialog(
                 viaCount = wayStops.size,
-                inAppAvailable = mode == com.visualzyzy.chuxingdazi.data.tencent.TravelMode.DRIVING,
+                inAppAvailable = true,
                 onStillJump = { dontRemind ->
                     jumpExternal(app)
                     if (dontRemind && !viaDropAck) {
@@ -925,6 +974,46 @@ fun RouteScreen(
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier
                             .clickable { viewModel.clearPlanFailDialog() }
+                            .padding(8.dp),
+                    )
+                },
+            )
+        }
+
+        // S31 断链场景 A 预检（§3.4，2026-11-26）：「第 N 段（a → a'）该时段无公交」
+        // +「仍要出发」（走到断点再决定）/「取消」。文案短句（「提示一律简短」令）。
+        pendingTransitBreak?.let { fails ->
+            val leg = fails.firstOrNull() ?: 0
+            val names = buildList {
+                origin?.let { add(it.name) }
+                addAll(wayStops.map { it.name })
+                destination?.let { add(it.name) }
+            }
+            val a = names.getOrNull(leg) ?: "起点"
+            val b = names.getOrNull(leg + 1) ?: "终点"
+            AlertDialog(
+                onDismissRequest = { pendingTransitBreak = null },
+                title = { Text(text = "第 ${leg + 1} 段该时段无公交", fontSize = 15.sp, fontWeight = FontWeight.SemiBold) },
+                text = { Text(text = "「$a → $b」该时段无可乘线路。仍可出发，走到断点时再选步行/骑行替代。", fontSize = 13.sp) },
+                confirmButton = {
+                    Text(
+                        text = "仍要出发",
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .clickable {
+                                pendingTransitBreak = null
+                                launchBusGuide()
+                            }
+                            .padding(8.dp),
+                    )
+                },
+                dismissButton = {
+                    Text(
+                        text = "取消",
+                        color = Color(0xFF8A93A3),
+                        modifier = Modifier
+                            .clickable { pendingTransitBreak = null }
                             .padding(8.dp),
                     )
                 },
