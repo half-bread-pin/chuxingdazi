@@ -49,6 +49,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import com.visualzyzy.chuxingdazi.data.db.entity.ListEntity
 import com.visualzyzy.chuxingdazi.data.repo.ListRepository
+import com.visualzyzy.chuxingdazi.ui.common.RenameResult
+import com.visualzyzy.chuxingdazi.ui.common.renameFromBaseline
 import com.visualzyzy.chuxingdazi.ui.theme.Primary
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
@@ -85,13 +87,14 @@ class ListsViewModel @Inject constructor(
         false
     }
 
-    /** @return false = 已有同名清单（改名撞名同样 Toast + 对话框保持打开） */
-    suspend fun rename(id: String, name: String): Boolean = try {
-        listRepository.rename(id, name)
-        true
-    } catch (e: com.visualzyzy.chuxingdazi.data.repo.NameConflictException) {
-        false
-    }
+    internal suspend fun rename(baseline: ListEntity, name: String): RenameResult =
+        renameFromBaseline(
+            originalName = baseline.name,
+            originalUpdatedAt = baseline.updatedAt,
+            readCurrent = { listRepository.getById(baseline.id)?.let { it.name to it.updatedAt } },
+        ) { expectedUpdatedAt ->
+            listRepository.renameVersioned(baseline.id, expectedUpdatedAt, name)
+        }
 
     fun setColor(id: String, color: String?) {
         viewModelScope.launch { listRepository.setColor(id, color) }
@@ -124,6 +127,9 @@ fun ListsScreen(
     var createInput by remember { mutableStateOf("") }
     var renameTarget by remember { mutableStateOf<ListEntity?>(null) }
     var renameInput by remember { mutableStateOf("") }
+    var renameConflict by remember { mutableStateOf<String?>(null) }
+    // 改名提交中的目标清单 id：提交期间禁用确认并忽略重复点击
+    var renameSubmittingId by remember { mutableStateOf<String?>(null) }
     var deleteTarget by remember { mutableStateOf<ListEntity?>(null) }
 
     // 返回键守卫：弹层（新建/改名换色删除/子确认）开着时先关弹层，再放行路由返回
@@ -132,7 +138,7 @@ fun ListsScreen(
         enabled = showCreate || renameTarget != null || deleteTarget != null,
     ) {
         showCreate = false
-        renameTarget = null
+        if (renameSubmittingId == null) renameTarget = null
         deleteTarget = null
     }
 
@@ -189,6 +195,7 @@ fun ListsScreen(
                             onLongClick = {
                                 renameTarget = row.list
                                 renameInput = row.list.name
+                                renameConflict = null
                             },
                         ),
                 ) {
@@ -275,8 +282,9 @@ fun ListsScreen(
     renameTarget?.let { list ->
         // P3 小瑕疵修复：setColor 后 rows 已更新，但捕获的 list 是旧对象；从 rows 里取最新值刷新描边
         val current = rows.firstOrNull { it.list.id == list.id }?.list ?: list
+        val conflictMessage = renameConflict
         AlertDialog(
-            onDismissRequest = { renameTarget = null },
+            onDismissRequest = { if (renameSubmittingId == null) renameTarget = null },
             title = { Text("改名 / 换色 / 排序 / 删除", fontSize = 15.sp, fontWeight = FontWeight.SemiBold) },
             text = {
                 Column {
@@ -285,6 +293,12 @@ fun ListsScreen(
                         onValueChange = { renameInput = com.visualzyzy.chuxingdazi.ui.common.NameLimit.clamp(it) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
+                        isError = conflictMessage != null,
+                        supportingText = if (conflictMessage != null) {
+                            { Text(conflictMessage) }
+                        } else {
+                            null
+                        },
                     )
                     Spacer(modifier = Modifier.height(10.dp))
                     Text(text = "颜色", fontSize = 11.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -329,7 +343,7 @@ fun ListsScreen(
                             fontSize = 13.sp,
                             color = if (idx > 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
                             modifier = Modifier
-                                .clickable(enabled = idx > 0) {
+                                .clickable(enabled = idx > 0 && renameSubmittingId == null) {
                                     renameTarget = null
                                     viewModel.move(list.id, -1)
                                 }
@@ -341,7 +355,7 @@ fun ListsScreen(
                             fontSize = 13.sp,
                             color = if (idx >= 0 && idx < rows.lastIndex) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
                             modifier = Modifier
-                                .clickable(enabled = idx >= 0 && idx < rows.lastIndex) {
+                                .clickable(enabled = idx >= 0 && idx < rows.lastIndex && renameSubmittingId == null) {
                                     renameTarget = null
                                     viewModel.move(list.id, +1)
                                 }
@@ -354,7 +368,7 @@ fun ListsScreen(
                         fontSize = 13.sp,
                         color = MaterialTheme.colorScheme.error,
                         modifier = Modifier
-                            .clickable {
+                            .clickable(enabled = renameSubmittingId == null) {
                                 deleteTarget = list
                                 renameTarget = null
                             }
@@ -364,24 +378,53 @@ fun ListsScreen(
             },
             confirmButton = {
                 TextButton(
-                    enabled = renameInput.isNotBlank(),
+                    enabled = renameInput.isNotBlank() && renameSubmittingId == null,
                     onClick = {
-                        // 遗留 #2 补完（2026-11-19）：改名撞名同样 Toast + 对话框保持打开
-                        scope.launch {
-                            if (viewModel.rename(list.id, renameInput.trim())) {
-                                renameTarget = null
-                            } else {
-                                android.widget.Toast.makeText(
-                                    context,
-                                    "已有同名清单",
-                                    android.widget.Toast.LENGTH_SHORT,
-                                ).show()
+                        // 改名撞名同样 Toast + 对话框保持打开；提交期间忽略重复点击
+                        if (renameSubmittingId == null) {
+                            val targetId = list.id
+                            val newName = renameInput.trim()
+                            renameSubmittingId = targetId
+                            scope.launch {
+                                try {
+                                    when (val result = viewModel.rename(list, newName)) {
+                                        RenameResult.Success, RenameResult.NotFound -> renameTarget = null
+                                        is RenameResult.NameChanged -> renameConflict = result.message
+                                        RenameResult.DuplicateName ->
+                                            android.widget.Toast.makeText(
+                                                context,
+                                                "已有同名清单",
+                                                android.widget.Toast.LENGTH_SHORT,
+                                            ).show()
+                                        RenameResult.VersionConflict ->
+                                            android.widget.Toast.makeText(
+                                                context,
+                                                "清单刚被其他操作修改，改名没有保存，请重试",
+                                                android.widget.Toast.LENGTH_SHORT,
+                                            ).show()
+                                        RenameResult.Failed ->
+                                            android.widget.Toast.makeText(
+                                                context,
+                                                "改名失败，请重试",
+                                                android.widget.Toast.LENGTH_SHORT,
+                                            ).show()
+                                    }
+                                } finally {
+                                    if (renameSubmittingId == targetId) renameSubmittingId = null
+                                }
                             }
                         }
                     },
-                ) { Text("保存", color = MaterialTheme.colorScheme.primary) }
+                ) {
+                    Text(
+                        text = if (renameSubmittingId != null) "保存中…" else "保存",
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
             },
-            dismissButton = { TextButton(onClick = { renameTarget = null }) { Text("取消") } },
+            dismissButton = {
+                TextButton(enabled = renameSubmittingId == null, onClick = { renameTarget = null }) { Text("取消") }
+            },
         )
     }
 

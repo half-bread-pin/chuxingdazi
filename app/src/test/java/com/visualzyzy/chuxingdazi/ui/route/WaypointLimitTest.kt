@@ -38,8 +38,8 @@ class WaypointLimitTest {
 
     private fun viewModel(): RouteViewModel = RouteViewModel(
         SavedStateHandle(),
-        PlaceRepositoryImpl(db.placeDao(), db.placeListDao(), db.tripPlaceDao(), db.scheduleDao(), db.trafficLegDao()),
-        TripRepositoryImpl(db, db.tripDao(), db.tripPlaceDao(), db.scheduleDao()),
+        PlaceRepositoryImpl(db, db.placeDao(), db.placeListDao(), db.tripPlaceDao(), db.scheduleDao(), db.trafficLegDao()),
+        TripRepositoryImpl(db, db.tripDao(), db.tripPlaceDao(), db.scheduleDao(), db.placeDao()),
         RouteTransfer(),
         CategoryRepositoryImpl(db, db.categoryDao(), db.placeDao()),
         ApplicationProvider.getApplicationContext(),

@@ -50,11 +50,12 @@ import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.visualzyzy.chuxingdazi.data.db.entity.TripEntity
+import com.visualzyzy.chuxingdazi.ui.common.RenameResult
 import com.visualzyzy.chuxingdazi.ui.theme.Primary
 import java.time.LocalDate
 import kotlinx.coroutines.launch
 
-/** S23 行程列表（§6 S23）：进行中 → 未来 → 未定日期 → 已结束。 */
+/** S23 行程列表：进行中 → 未来 → 未定日期 → 已结束。 */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun TripListScreen(
@@ -73,14 +74,16 @@ fun TripListScreen(
     var menuTrip by remember { mutableStateOf<TripEntity?>(null) }
     var showRename by remember { mutableStateOf<TripEntity?>(null) }
     var showDeleteConfirm by remember { mutableStateOf<TripEntity?>(null) }
-    var renameInput by remember { mutableStateOf("") }
+    var renameConflict by remember { mutableStateOf<String?>(null) }
+    // 改名提交中的行程 id：提交期间禁用确认并忽略重复点击
+    var renameSubmittingId by remember { mutableStateOf<String?>(null) }
 
-    // 返回键守卫：长按菜单/改名/删除确认开着时先关弹层，再放行路由返回（第十五轮）
+    // 返回键守卫：长按菜单/改名/删除确认开着时先关弹层，再放行路由返回
     androidx.activity.compose.BackHandler(
         enabled = menuTrip != null || showRename != null || showDeleteConfirm != null,
     ) {
         menuTrip = null
-        showRename = null
+        if (renameSubmittingId == null) showRename = null
         showDeleteConfirm = null
     }
 
@@ -111,7 +114,7 @@ fun TripListScreen(
                 Spacer(modifier = Modifier.width(26.dp))
             }
             Text(
-                text = "我的行程", // P24（2026-11-02）：原「每条行程是一条独立的时间轴，点位各排各的」
+                text = "我的行程",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 16.dp),
@@ -143,9 +146,7 @@ fun TripListScreen(
                         .padding(horizontal = 16.dp),
                     verticalArrangement = Arrangement.spacedBy(11.dp),
                 ) {
-                    // 遗留 #1 修复（2026-11-18）：sortTrips 早已定义却从未被调用，列表一直按
-                    // DB 插入序渲染——§6 S23 规定「进行中 → 未来（start 升序）→ 未定日期 →
-                    // 已结束（end 降序）」，现按该排序渲染。
+                    // 列表按 S23 排序渲染：进行中 → 未来（start 升序）→ 未定日期 → 已结束（end 降序）。
                     items(
                         viewModel.sortTrips(trips, today),
                         key = { it.id },
@@ -255,7 +256,7 @@ fun TripListScreen(
             }
         }
 
-        // 长按菜单：在地图上查看 / 改名 / 删除（§6 S23）
+        // 长按菜单：在地图上查看 / 改名 / 删除
         menuTrip?.let { trip ->
             AlertDialog(
                 onDismissRequest = { menuTrip = null },
@@ -268,8 +269,8 @@ fun TripListScreen(
                         }
                         MenuRow("改名") {
                             menuTrip = null
-                            renameInput = trip.name
-                            showRename = trip
+                            renameConflict = null
+                            showRename = trips.firstOrNull { it.id == trip.id } ?: trip
                         }
                         MenuRow("删除行程", danger = true) {
                             menuTrip = null
@@ -286,18 +287,33 @@ fun TripListScreen(
             OutlinedTextFieldCommit(
                 title = "改名",
                 initial = trip.name,
-                // 遗留 #4 修复（2026-11-18）：行程名此前完全没挂限长（90 个半角字符可入），
-                // 与 S24 新建口径（§6 S24「名称最多 20 字」）统一——同宽度语义 + Toast 提示。
+                // 行程名限长与 S24 新建同口径（最多 20 字宽度语义），超长给 Toast 提示。
                 clamp = {
                     com.visualzyzy.chuxingdazi.ui.common.NameLimit.clampTo(
                         it, TRIP_NAME_MAX_WIDTH, "行程名称最多20个字",
                     )
                 },
-                onDismiss = { showRename = null },
+                submitting = renameSubmittingId != null,
+                conflictMessage = renameConflict,
+                onDismiss = { if (renameSubmittingId == null) showRename = null },
                 onCommit = { newName ->
-                    scope.launch {
-                        viewModel.rename(trip.id, newName)
-                        showRename = null
+                    if (renameSubmittingId == null) {
+                        val targetId = trip.id
+                        renameSubmittingId = targetId
+                        scope.launch {
+                            try {
+                                val feedback = tripRenameUiFeedback(viewModel.rename(trip, newName))
+                                feedback.conflictMessage?.let { renameConflict = it }
+                                feedback.message?.let {
+                                    android.widget.Toast.makeText(context, it, android.widget.Toast.LENGTH_SHORT).show()
+                                }
+                                if (feedback.closeDialog) {
+                                    showRename = null
+                                }
+                            } finally {
+                                if (renameSubmittingId == targetId) renameSubmittingId = null
+                            }
+                        }
                     }
                 },
             )
@@ -353,8 +369,28 @@ private fun MenuRow(text: String, danger: Boolean = false, onClick: () -> Unit) 
     )
 }
 
-/** 行程名宽度上限（§6 S24「名称最多 20 字」，半角 0.5 计 —— 与 NameLimit 同一套宽度语义）。 */
+/** 行程名宽度上限（S24「名称最多 20 字」，半角 0.5 计 —— 与 NameLimit 同一套宽度语义）。 */
 internal const val TRIP_NAME_MAX_WIDTH = 20f
+
+/** 行程改名的界面反馈：提示文案与是否关闭改名对话框。 */
+internal data class TripRenameUiFeedback(
+    val message: String?,
+    val closeDialog: Boolean,
+    val conflictMessage: String? = null,
+)
+
+internal fun tripRenameUiFeedback(result: RenameResult): TripRenameUiFeedback =
+    when (result) {
+        RenameResult.Success -> TripRenameUiFeedback(null, closeDialog = true)
+        RenameResult.NotFound ->
+            TripRenameUiFeedback("行程不存在，改名没有保存", closeDialog = true)
+        is RenameResult.NameChanged ->
+            TripRenameUiFeedback(null, closeDialog = false, conflictMessage = result.message)
+        RenameResult.VersionConflict ->
+            TripRenameUiFeedback("改名没成功：行程刚被其他操作修改，请重试", closeDialog = false)
+        RenameResult.Failed, RenameResult.DuplicateName ->
+            TripRenameUiFeedback("改名失败，请重试", closeDialog = false)
+    }
 
 @Composable
 private fun OutlinedTextFieldCommit(
@@ -362,6 +398,8 @@ private fun OutlinedTextFieldCommit(
     initial: String,
     onDismiss: () -> Unit,
     onCommit: (String) -> Unit,
+    submitting: Boolean = false,
+    conflictMessage: String? = null,
     clamp: (String) -> String = { it },
 ) {
     var text by remember { mutableStateOf(initial) }
@@ -373,13 +411,27 @@ private fun OutlinedTextFieldCommit(
                 value = text,
                 onValueChange = { text = clamp(it) },
                 singleLine = true,
+                isError = conflictMessage != null,
+                supportingText = if (conflictMessage != null) {
+                    { Text(conflictMessage) }
+                } else {
+                    null
+                },
             )
         },
         confirmButton = {
             Text(
-                text = "确定",
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.clickable { if (text.isNotBlank()) onCommit(text.trim()) }.padding(8.dp),
+                text = if (submitting) "保存中…" else "确定",
+                color = if (submitting) {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                } else {
+                    MaterialTheme.colorScheme.primary
+                },
+                modifier = Modifier
+                    .clickable(enabled = !submitting && text.isNotBlank()) {
+                        if (!submitting && text.isNotBlank()) onCommit(text.trim())
+                    }
+                    .padding(8.dp),
             )
         },
         dismissButton = {

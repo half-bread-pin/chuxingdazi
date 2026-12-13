@@ -48,6 +48,7 @@ object DatabaseModule {
                 ChuxingdaziDatabase.MIGRATION_7_8,
                 ChuxingdaziDatabase.MIGRATION_8_9,
                 ChuxingdaziDatabase.MIGRATION_9_10,
+                ChuxingdaziDatabase.MIGRATION_10_11,
             )
             .build()
 

@@ -56,26 +56,43 @@ import com.visualzyzy.chuxingdazi.data.db.entity.PlaceEntity
 import com.visualzyzy.chuxingdazi.data.model.FieldSchemaCodec
 import com.visualzyzy.chuxingdazi.data.model.FieldType
 import com.visualzyzy.chuxingdazi.data.model.FieldValuesCodec
+import com.visualzyzy.chuxingdazi.data.model.excludingCustomFieldKeys
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.launch
-import kotlinx.serialization.json.JsonPrimitive
 
 /**
- * S08 编辑点位（§6 S08）：名称 / 分类方块 / 地址块（调整→S06）/ 分类专属字段区（数据驱动）/
+ * 保存点位的提交闸门：同一时刻只允许一次保存，重复点击被忽略；成功或失败后调用 [finish] 恢复可提交。
+ */
+internal class PlaceSaveSubmitState {
+    var saving by mutableStateOf(false)
+        private set
+
+    fun tryBegin(): Boolean {
+        if (saving) return false
+        saving = true
+        return true
+    }
+
+    fun finish() {
+        saving = false
+    }
+}
+
+/**
+ * S08 编辑点位：名称 / 分类方块 / 地址块（调整→S06）/ 分类专属字段区（数据驱动）/
  * 加入清单 chips / 备注 / 底部保存。切换分类时已填的同 key 字段值保留。
  *
- * 2026-11-19（用户定调）：分类横排换成与 s05_add_point / S06 添加卡片同一组件
- * （CategorySelectorRow：56dp 方块、分类色图标、横滚、＋新建块）——此前是 take(7) 固定排，
- * 自定义分类被截断、行末方块挤压、也没有新建入口。
+ * 分类横排使用与 S05 添加点位 / S06 添加卡片同一组件
+ * （CategorySelectorRow：56dp 方块、分类色图标、横滚、＋新建块）——横滚，不截断为固定数量。
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun EditPlaceScreen(
     onClose: () -> Unit,
     onAdjustCoords: (placeId: String) -> Unit,
-    // 2026-11-19 新建分类「新建颜色」：S18 草稿调色回传（savedStateHandle 链，同 S09 口径）
+    // 新建分类「新建颜色」：S18 草稿调色回传（savedStateHandle 链，与 S09 同语义）
     draftColorFlow: kotlinx.coroutines.flow.StateFlow<String>? = null,
     onConsumeDraftColor: () -> Unit = {},
     onPickDraftColor: (initialHex: String) -> Unit = {},
@@ -89,16 +106,34 @@ fun EditPlaceScreen(
     val categories by viewModel.categories.collectAsStateWithLifecycle()
     val allLists by viewModel.allLists.collectAsStateWithLifecycle()
 
+    // 保存点位提交中：提交期间忽略重复点击并禁用按钮；失败由 writeEvents 恢复可点，成功关闭页面
+    val saveSubmit = remember { PlaceSaveSubmitState() }
+    val savingPlace = saveSubmit.saving
+
+    // 保存被版本守卫拒绝（点位刚被其它操作改过）时提示，不静默失败
+    LaunchedEffect(Unit) {
+        viewModel.writeEvents.collect { msg ->
+            try {
+                saveSubmit.finish()
+                android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show()
+            } catch (_: Exception) {
+                // 提示失败不影响提交闸门复位
+            }
+        }
+    }
+
     var loaded by remember { mutableStateOf(false) }
+    // 表单装载时的点位行：未保存修改的检测以它为准，不用实时行（别处改动不算用户改过）
+    var basePlace by remember { mutableStateOf<PlaceEntity?>(null) }
     var nameInput by remember { mutableStateOf("") }
     var selectedCategoryId by remember { mutableStateOf<String?>(null) }
     var noteInput by remember { mutableStateOf("") }
     val fieldInputs = remember { mutableStateMapOf<String, String>() } // key → 用户输入文本（切换分类保留）
-    // 点位自定义字段定义（字段模板升级 §3.1）：schema 编辑态，保存时随 place 落库
+    // 点位自定义字段定义：schema 编辑态，保存时随 place 落库
     var customDefs by remember { mutableStateOf(listOf<com.visualzyzy.chuxingdazi.data.model.FieldDef>()) }
     var selectedListIds by remember { mutableStateOf(setOf<String>()) }
     var originalListIds by remember { mutableStateOf(setOf<String>()) }
-    // S08 2026-11-21 补齐（承接原 S29 面板能力）：图标 / 已到访 / 删除
+    // 图标 / 已到访 / 删除
     var customIconKey by remember { mutableStateOf<String?>(null) }
     var showIconPicker by remember { mutableStateOf(false) }
     var visitedInput by remember { mutableStateOf(false) }
@@ -107,7 +142,7 @@ fun EditPlaceScreen(
     var deleteImpactLoaded by remember { mutableStateOf(false) }
     var showDiscardConfirm by remember { mutableStateOf(false) }
     var showNewListDialog by remember { mutableStateOf(false) }
-    // 新建分类（2026-11-19 与添加卡片同操作）：rememberSaveable——去 S18 调色跨页往返恢复
+    // 新建分类（与添加卡片同操作）：rememberSaveable——去 S18 调色跨页往返恢复
     var showNewCategoryDialog by rememberSaveable { mutableStateOf(false) }
     var pendingCustomColor by remember { mutableStateOf<String?>(null) }
     val draftColor = draftColorFlow?.collectAsStateWithLifecycle(initialValue = "")?.value
@@ -141,30 +176,39 @@ fun EditPlaceScreen(
         }
     }
 
-    // 初始化一次（S06 调整模式保存回来时 place Flow 自动刷新，但不覆盖用户正在编辑的内容）
-    LaunchedEffect(place?.id) {
-        val p = place ?: return@LaunchedEffect
-        if (loaded) return@LaunchedEffect
-        loaded = true
+    // 把点位行装进表单：进入页面时装一次（S06 调整模式保存回来时 place Flow 自动刷新，
+    // 但不覆盖用户正在编辑的内容）；保存冲突后保留用户草稿，不重填表单。
+    suspend fun loadForm(p: PlaceEntity) {
+        val listIds = viewModel.memberListIds()
+        viewModel.onFormLoaded(p)
+        basePlace = p
         nameInput = p.name
         selectedCategoryId = p.categoryId
         noteInput = p.note.orEmpty()
-        originalListIds = viewModel.memberListIds()
-        selectedListIds = originalListIds
+        originalListIds = listIds
+        selectedListIds = listIds
+        fieldInputs.clear()
         FieldValuesCodec.decode(p.fieldValues).forEach { (key, element) ->
-            fieldInputs[key] = (element as? JsonPrimitive)?.content ?: element.toString()
+            fieldInputs[key] = FieldValuesCodec.toTextInput(element)
         }
         customDefs = com.visualzyzy.chuxingdazi.data.model.FieldSchemaCodec.decode(p.customSchema)
         customIconKey = p.iconKey
         visitedInput = p.visited
+        loaded = true
+    }
+
+    LaunchedEffect(place?.id) {
+        val p = place ?: return@LaunchedEffect
+        if (loaded) return@LaunchedEffect
+        loadForm(p)
     }
 
     val selectedCategory = categories.firstOrNull { it.id == selectedCategoryId }
-    val dirty = nameInput != (place?.name ?: "") ||
-        selectedCategoryId != place?.categoryId ||
-        noteInput != (place?.note ?: "") ||
-        (customIconKey ?: "") != (place?.iconKey ?: "") ||
-        visitedInput != (place?.visited ?: false)
+    val dirty = nameInput != (basePlace?.name ?: "") ||
+        selectedCategoryId != basePlace?.categoryId ||
+        noteInput != (basePlace?.note ?: "") ||
+        (customIconKey ?: "") != (basePlace?.iconKey ?: "") ||
+        visitedInput != (basePlace?.visited ?: false)
 
     fun requestClose() {
         if (dirty) showDiscardConfirm = true else onClose()
@@ -176,7 +220,7 @@ fun EditPlaceScreen(
             .statusBarsPadding()
             .navigationBarsPadding(),
     ) {
-        // 顶部导航：取消 / 编辑点位 / 保存（§6 S08 布局 1）
+        // 顶部导航：取消 / 编辑点位 / 保存（S08 布局 1）
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -197,7 +241,7 @@ fun EditPlaceScreen(
                 textAlign = TextAlign.Center,
                 modifier = Modifier.weight(1f),
             )
-            // 第十六轮：顶栏「保存」删除——表单只留底部一处保存，不再两套提交方式
+            // 顶栏不设「保存」：表单只在底部保留一处保存入口。
             Spacer(modifier = Modifier.width(26.dp))
         }
         Spacer(modifier = Modifier.height(4.dp))
@@ -208,7 +252,7 @@ fun EditPlaceScreen(
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp),
         ) {
-            // 名称（§6 S08 布局 2）
+            // 名称（S08 布局 2）
             Text(text = "名称", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(modifier = Modifier.height(6.dp))
             OutlinedTextField(
@@ -221,7 +265,7 @@ fun EditPlaceScreen(
             )
             Spacer(modifier = Modifier.height(14.dp))
 
-            // 分类：横排方块（2026-11-19 换与 s05_add_point/S06 同一组件——横滚 + ＋新建）
+            // 分类：横排方块（与 S05/S06 同一组件——横滚 + ＋新建）
             Text(text = "分类", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(modifier = Modifier.height(6.dp))
             com.visualzyzy.chuxingdazi.ui.common.CategorySelectorRow(
@@ -233,7 +277,7 @@ fun EditPlaceScreen(
             )
             Spacer(modifier = Modifier.height(14.dp))
 
-            // 图标行（2026-11-21 S08 补齐，承接原 S29 面板能力）：跟随分类 / 自定义图标
+            // 图标行：跟随分类 / 自定义图标
             val iconCategory = selectedCategory
             com.visualzyzy.chuxingdazi.ui.common.PlaceIconRow(
                 categoryColorHex = iconCategory?.color,
@@ -243,7 +287,7 @@ fun EditPlaceScreen(
             )
             Spacer(modifier = Modifier.height(14.dp))
 
-            // 地址块：浅灰 + 坐标 + 调整（§6 S08 布局 4）
+            // 地址块：浅灰 + 坐标 + 调整（S08 布局 4）
             Surface(
                 shape = RoundedCornerShape(13.dp),
                 color = MaterialTheme.colorScheme.surfaceVariant,
@@ -260,7 +304,7 @@ fun EditPlaceScreen(
                             maxLines = 2,
                         )
                         place?.let {
-                            // 坐标系标注：腾讯版全库 GCJ02（2026-11-19 顺手纠正残留的 BD09 文案）
+                            // 坐标系标注：全库统一 GCJ02
                             Text(
                                 text = "%.4f, %.4f · GCJ02".format(it.lat, it.lng),
                                 fontSize = 10.5.sp,
@@ -278,10 +322,10 @@ fun EditPlaceScreen(
             }
             Spacer(modifier = Modifier.height(14.dp))
 
-            // 分类专属字段区（§6 S08 布局 5）：切换分类立即重渲染（保留同 key 已填值）
-            // 第十六轮：空模板（如「其他」）不再渲染「来自分类模板」的空块（与 S06/S05b 同口径）
+            // 分类专属字段区（S08 布局 5）：切换分类立即重渲染（保留同 key 已填值）
+            // 空模板（如「其他」）不渲染「来自分类模板」的空块（与 S06/S05b 一致）
             if (selectedCategory != null) {
-                val schema = FieldSchemaCodec.decode(selectedCategory.fieldSchema)
+                val schema = FieldSchemaCodec.decode(selectedCategory.fieldSchema).excludingCustomFieldKeys(customDefs)
                 if (schema.isNotEmpty()) {
                 Text(
                     text = "${selectedCategory.name}信息 · 来自「${selectedCategory.name}」分类模板",
@@ -307,7 +351,7 @@ fun EditPlaceScreen(
                 Spacer(modifier = Modifier.height(6.dp))
             }
 
-            // 点位自定义字段区（字段模板升级 §3.2）：分类模板字段之后、加入清单之前
+            // 点位自定义字段区：分类模板字段之后、加入清单之前
             com.visualzyzy.chuxingdazi.ui.common.CustomFieldsSection(
                 defs = customDefs,
                 templateLabels = (selectedCategory?.let { FieldSchemaCodec.decode(it.fieldSchema) } ?: emptyList())
@@ -321,7 +365,7 @@ fun EditPlaceScreen(
             )
             Spacer(modifier = Modifier.height(14.dp))
 
-            // 加入清单：多选 chips + ＋新建（§6 S08 布局 6）
+            // 加入清单：多选 chips + ＋新建（S08 布局 6）
             Text(text = "加入清单", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(modifier = Modifier.height(6.dp))
             FlowRow(
@@ -366,7 +410,7 @@ fun EditPlaceScreen(
             }
             Spacer(modifier = Modifier.height(14.dp))
 
-            // 已到访开关（2026-11-21 S08 补齐，承接原 S29 面板能力）：随「保存」统一落库
+            // 已到访开关：随「保存」统一落库
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(text = "已到访", fontSize = 13.5.sp)
@@ -384,7 +428,7 @@ fun EditPlaceScreen(
             }
             Spacer(modifier = Modifier.height(14.dp))
 
-            // 备注：74dp 多行输入（§6 S08 布局 7）
+            // 备注：74dp 多行输入（S08 布局 7）
             Text(text = "备注", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(modifier = Modifier.height(6.dp))
             OutlinedTextField(
@@ -398,7 +442,7 @@ fun EditPlaceScreen(
             )
             Spacer(modifier = Modifier.height(14.dp))
 
-            // 删除行（2026-11-21 S08 补齐，承接原 S29 面板删除能力）：红底垃圾桶 + 影响说明
+            // 删除行：红底垃圾桶 + 影响说明
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
                     modifier = Modifier
@@ -429,44 +473,71 @@ fun EditPlaceScreen(
             Spacer(modifier = Modifier.height(16.dp))
         }
 
-        // 底部固定「保存点位」（§6 S08 布局 8）——第十六轮：表单唯一保存入口；
-        // 名称为空不可保存（优化建议：名称空着不能存成点位）
-        val canSave = nameInput.isNotBlank() && place != null
+        // 底部固定「保存点位」（S08 布局 8）：表单唯一保存入口；
+        // 名称为空不可保存
+        val canSave = loaded && nameInput.isNotBlank() && place != null && selectedCategory != null
+        val saveEnabled = canSave && !savingPlace
         Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(48.dp)
                     .background(
-                        if (canSave) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                        if (saveEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
                         RoundedCornerShape(14.dp),
                     )
-                    .clickable(enabled = canSave) {
-                        val p = place ?: return@clickable
-                        val schema = selectedCategory?.let { FieldSchemaCodec.decode(it.fieldSchema) }.orEmpty()
-                        // 字段模板升级 §3.1：自定义字段（p_ 前缀）的值也要编码落库——schema 取「模板 + 自定义」并集
-                        val valuesJson = FieldValuesCodec.fromTextInputs(
-                            schema + customDefs,
-                            fieldInputs,
-                        )
-                        viewModel.save(
-                            name = nameInput,
-                            categoryId = selectedCategoryId ?: p.categoryId,
-                            note = noteInput,
-                            fieldValuesJson = valuesJson,
-                            customSchemaJson = com.visualzyzy.chuxingdazi.data.model.FieldSchemaCodec.encode(customDefs),
-                            iconKey = customIconKey,
-                            visited = visitedInput,
-                            selectedListIds = selectedListIds,
-                            originalListIds = originalListIds,
-                            onSaved = onClose,
-                        )
+                    .clickable(enabled = saveEnabled) {
+                        val category = selectedCategory ?: return@clickable
+                        val initial = basePlace ?: return@clickable
+                        if (!saveSubmit.tryBegin()) return@clickable
+                        try {
+                            val initialValues = FieldValuesCodec.decode(initial.fieldValues)
+                            val previousValues = if (category.id == initial.categoryId) {
+                                initialValues
+                            } else {
+                                val retainedCustomKeys = FieldSchemaCodec.decode(initial.customSchema)
+                                    .map { it.key }.intersect(customDefs.map { it.key })
+                                initialValues.filterKeys { it in retainedCustomKeys }
+                            }
+                            val schema = FieldSchemaCodec.decode(category.fieldSchema)
+                            val valuesJson = FieldValuesCodec.fromTextInputs(
+                                schema.excludingCustomFieldKeys(customDefs) + customDefs,
+                                fieldInputs,
+                                previousValues,
+                            )
+                            viewModel.save(
+                                name = nameInput,
+                                categoryId = category.id,
+                                note = noteInput,
+                                fieldValuesJson = valuesJson,
+                                customSchemaJson = com.visualzyzy.chuxingdazi.data.model.FieldSchemaCodec.encode(customDefs),
+                                iconKey = customIconKey,
+                                visited = visitedInput,
+                                selectedListIds = selectedListIds,
+                                originalListIds = originalListIds,
+                                onSaved = {
+                                    saveSubmit.finish()
+                                    onClose()
+                                },
+                            )
+                        } catch (e: Exception) {
+                            saveSubmit.finish()
+                            android.widget.Toast.makeText(
+                                context,
+                                "保存失败，请重试",
+                                android.widget.Toast.LENGTH_SHORT,
+                            ).show()
+                        }
                     },
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = if (nameInput.isBlank()) "填写名称后保存" else "保存点位",
-                    color = if (canSave) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+                    text = when {
+                        savingPlace -> "保存中…"
+                        nameInput.isBlank() -> "填写名称后保存"
+                        else -> "保存点位"
+                    },
+                    color = if (saveEnabled) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
@@ -502,7 +573,7 @@ fun EditPlaceScreen(
         )
     }
 
-    // 图标选择对话框（2026-11-21 S08 补齐；添加卡片同款组件）
+    // 图标选择对话框（与添加卡片同款组件）
     if (showIconPicker) {
         com.visualzyzy.chuxingdazi.ui.common.IconPickerDialog(
             currentKey = customIconKey,
@@ -516,7 +587,7 @@ fun EditPlaceScreen(
         )
     }
 
-    // 删除确认（2026-11-21 S08 补齐；影响统计 = S29 面板同款：清单数 + 行程安排数）
+    // 删除确认（影响统计：清单数 + 行程安排数）
     if (showDeleteConfirm) {
         androidx.compose.runtime.LaunchedEffect(Unit) {
             val impact = viewModel.impactOfDelete()
@@ -581,7 +652,7 @@ fun EditPlaceScreen(
                     modifier = Modifier.clickable {
                         if (newListName.isNotBlank()) {
                             scope.launch {
-                                // 第十六轮：重名 Toast、对话框保持打开（与 S05 一致）
+                                // 重名给 Toast 提示，对话框保持打开（与 S05 一致）
                                 val created = viewModel.createList(newListName)
                                 if (created != null) {
                                     selectedListIds = selectedListIds + created.id
@@ -603,7 +674,7 @@ fun EditPlaceScreen(
         )
     }
 
-    // 新建分类（2026-11-19 与 s05_add_point/S06 卡片同操作）：页内创建 + 自动选中 + 滚到行末
+    // 新建分类（与 S05/S06 卡片同操作）：页内创建 + 自动选中 + 滚到行末
     if (showNewCategoryDialog) {
         com.visualzyzy.chuxingdazi.ui.common.NewCategoryDialog(
             onDismiss = { showNewCategoryDialog = false },

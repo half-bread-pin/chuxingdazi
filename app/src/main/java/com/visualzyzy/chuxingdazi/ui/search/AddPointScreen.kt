@@ -394,6 +394,9 @@ fun AddPointScreen(
                                     addFieldInputs.value,
                                 ),
                                 customSchemaJson = addCustomSchema,
+                                onFieldConflict = { message ->
+                                    Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+                                },
                             ) { added, coords ->
                                 if (added > 0) {
                                     Toast.makeText(context, "已添加到点位库", Toast.LENGTH_SHORT).show()

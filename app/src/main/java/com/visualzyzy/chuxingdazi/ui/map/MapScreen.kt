@@ -133,6 +133,13 @@ fun MapScreen(
     val categories by viewModel.categories.collectAsState()
     val categoriesById = remember(categories) { categories.associateBy { it.id } }
 
+    // 到访切换被版本守卫拒绝（点位刚被其它操作改过）时提示，不静默失败
+    LaunchedEffect(Unit) {
+        viewModel.writeEvents.collect { msg ->
+            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+        }
+    }
+
     val ak by Prefs.sdkKey(context).collectAsState(initial = null)
     // 第三十一轮：DataStore 异步读取完成前 ak 首帧为 null——若据此显示「地图不可用」空态，
     // 冷启动会先闪一屏错误页再恢复（用户实测）。等首个真实值落地（akChecked）后才允许空态出现；
@@ -154,6 +161,9 @@ fun MapScreen(
             onFirstFix = { lat, lng -> moveTo(lat, lng, zoom = 16f) }
         }
     }
+    // MapView 真正挂载就绪后各绘制/定位/相机 effect 才执行并在就绪变化时重跑
+    //（MapHost 异步预载期间 MapView 尚未创建，提前执行会丢失首轮渲染与相机恢复）。
+    var mapReady by remember { mutableStateOf(false) }
 
     var selectedPlaceId by remember { mutableStateOf<String?>(null) }
     // 第十六轮（近距离叠点）：散开态——叠点被点后，组内点位按真位置散开 + 底部列表
@@ -375,14 +385,15 @@ fun MapScreen(
     // 返回后新 MapView 停在 SDK 默认中心（天安门）。
 
     // 数据变化 → 重建标记（含筛选：样式/大小/标签/聚合/分类显隐/只看未到访）
-    LaunchedEffect(mapAvailable, visiblePlaces, categories, selectedPlaceId, filterState) {
-        if (mapAvailable) {
+    LaunchedEffect(mapReady, visiblePlaces, categories, selectedPlaceId, filterState) {
+        if (mapReady) {
             controller.renderPlaces(visiblePlaces, categoriesById, selectedPlaceId, filterState)
         }
     }
 
     // 面板/详情互斥时的地图 padding 联动
-    LaunchedEffect(showFilter, filterPanelHeightPx, selectedPlaceId, cardHeightPx) {
+    LaunchedEffect(mapReady, showFilter, filterPanelHeightPx, selectedPlaceId, cardHeightPx) {
+        if (!mapReady) return@LaunchedEffect
         when {
             selectedPlaceId != null && cardHeightPx > 0 -> controller.setViewPadding(cardHeightPx)
             showFilter && filterPanelHeightPx > 0 -> controller.setViewPadding(filterPanelHeightPx)
@@ -391,7 +402,8 @@ fun MapScreen(
     }
 
     // 选中点位 → 移到卡片上方可视区中央并放大一级（§6 S07）
-    LaunchedEffect(selectedPlaceId, cardHeightPx) {
+    LaunchedEffect(mapReady, selectedPlaceId, cardHeightPx) {
+        if (!mapReady) return@LaunchedEffect
         val place = selectedPlace ?: return@LaunchedEffect
         if (cardHeightPx > 0) {
             controller.focusPlace(place.lat, place.lng, cardHeightPx)
@@ -402,10 +414,10 @@ fun MapScreen(
     // 只在「点位库为空 + 筛选面板把显示标记开关从关拨到开」时弹出（FilterPanel onShowMarkersBlocked 回调），5 秒后自动淡出
 
     // S05「在地图上查看」：临时标记（不入库）+ 相机移动。
-    // key 带 mapAvailable：返回 S03 时 ak flow 先发 null 再发真值，只有 mapAvailable 变 true 才能画
-    LaunchedEffect(tempView, mapAvailable) {
+    // key 带 mapReady：MapView 就绪后才画，预载完成时重跑。
+    LaunchedEffect(tempView, mapReady) {
         tempView?.let { (lat, lng, name) ->
-            if (mapAvailable) controller.showTempMarker(lat, lng, name)
+            if (mapReady) controller.showTempMarker(lat, lng, name)
         }
     }
 
@@ -431,10 +443,10 @@ fun MapScreen(
     }
 
     // pointed_information 临时标记（标记点.png）：地图就绪才画；信息被忘记 → 移除
-    LaunchedEffect(tapped, mapAvailable) {
+    LaunchedEffect(tapped, mapReady) {
         if (tapped == null) {
             controller.clearTappedMarker()
-        } else if (mapAvailable) {
+        } else if (mapReady) {
             controller.showTappedMarker(tapped!!.lat, tapped!!.lng)
         }
     }
@@ -451,8 +463,8 @@ fun MapScreen(
     // S05 批量添加完成 → 缩放到包含全部新点位（§7.2 fitBounds）
     // P67（2026-11-04）第四轮：单点（S05b 详情页添加）直接定位置 17 级——
     // 退化 bounds 交给 newLatLngBounds 会得到不可用视野
-    LaunchedEffect(addedCoords, mapAvailable) {
-        if (addedCoords.isNotEmpty() && mapAvailable) {
+    LaunchedEffect(addedCoords, mapReady) {
+        if (addedCoords.isNotEmpty() && mapReady) {
             if (addedCoords.size == 2) {
                 controller.moveToImmediate(addedCoords[0], addedCoords[1], 17f)
             } else {
@@ -510,6 +522,7 @@ fun MapScreen(
                 controller = controller,
                 modifier = Modifier.fillMaxSize(),
                 onMapCreated = {
+                    mapReady = true
                     // P16（2026-11-02）：每次 MapView 新建都恢复相机快照（返回 S03 时不再跳回天安门）
                     // P67（2026-11-04）第四轮：S05b 详情页「添加标记」回传 added_coords 时跳过恢复，
                     // 让位给 fitBounds 聚焦新点位（否则恢复快照会把刚算好的视野顶掉）
@@ -536,6 +549,7 @@ fun MapScreen(
                         }
                     }
                 },
+                onMapDisposed = { mapReady = false },
             )
 
             // 顶部：城市下拉（P10）+ 搜索栏 + 路线按钮 + 临时 Key 入口

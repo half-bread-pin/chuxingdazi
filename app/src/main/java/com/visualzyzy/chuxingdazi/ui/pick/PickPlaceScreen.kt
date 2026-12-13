@@ -104,6 +104,12 @@ fun PickPlaceScreen(
     val context = LocalContext.current
     val viewModel: PickPlaceViewModel = hiltViewModel()
     val scope = rememberCoroutineScope()
+    // 坐标调整被版本守卫拒绝（点位刚被其它操作改过）时提示，不静默失败
+    LaunchedEffect(Unit) {
+        viewModel.writeEvents.collect { msg ->
+            android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show()
+        }
+    }
     val categories by viewModel.categories.collectAsState()
     // 第六轮（2026-11-06）：S06 地图也显示已有点位标记（按 S04 筛选面板的设置）
     val places by viewModel.places.collectAsState()
@@ -134,6 +140,8 @@ fun PickPlaceScreen(
     }
 
     val controller = remember { MapController(context) }
+    // MapView 实际挂载就绪（MapHost 异步预载完成后）：坐标定位/定位/渲染 effect 以此为 key。
+    var mapReady by remember { mutableStateOf(false) }
     // 第十六轮：一动地图就收起选点提示（避免压住 POI 名）
     var centerLat by remember { mutableStateOf(initialLat) }
     var centerLng by remember { mutableStateOf(initialLng) }
@@ -235,7 +243,7 @@ fun PickPlaceScreen(
     //   「进入前的地图中心点」自动移动到准星处（上半区中心），与用户要求一致。
     // ②对位前等两帧（withFrameNanos），确保读到的是准星收敛后的最终位置。
     var initialCameraApplied by remember { mutableStateOf(false) }
-    val cameraTargetReady = mapAvailable &&
+    val cameraTargetReady = mapReady &&
         crosshairCenter != androidx.compose.ui.geometry.Offset.Zero &&
         cardHeightPx > 0 &&
         (!isAdjustMode || adjustPlace != null)
@@ -273,8 +281,8 @@ fun PickPlaceScreen(
     // 否则连续拖放微调时，慢返回的旧地址会覆盖当前位置（真机实测：准星在北七家、地址是禄米仓）
     val geocodeEpoch = remember { intArrayOf(0) }
     var geocodeJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
-    LaunchedEffect(mapAvailable) {
-        if (mapAvailable) {
+    LaunchedEffect(mapReady) {
+        if (mapReady) {
             controller.onCameraIdle = { _, _, zoom ->
                 // 选点坐标一律用 projection(准星) 现场换算，**不用 status.target**——
                 // 真机实测（2026-11-01）：setViewPadding 下百度 SDK 的渲染中心与 status.target
@@ -326,14 +334,14 @@ fun PickPlaceScreen(
     // P66（2026-11-04）第四轮：S06 内显示用户当前位置蓝点（SDK 定位图层，地图拖动时蓝点
     // 保持钉在真实位置，不随准星移动）。onFirstFix 不设置 → 不移动相机，不打断选点；
     // MapHost onDispose → controller.detach() 里会 stopLocate。
-    LaunchedEffect(mapAvailable) {
-        if (mapAvailable) controller.startLocate()
+    LaunchedEffect(mapReady) {
+        if (mapReady) controller.startLocate()
     }
 
     // 第六轮（2026-11-06）：S06 地图也渲染已有点位标记（显示规则由 S04 筛选面板设置决定：
     // 显示标记总开关 / 样式 / 大小 / 名称标签 / 聚合 / 分类显隐 / 只看未到访，与主界面同一份偏好）
-    LaunchedEffect(mapAvailable, visiblePlaces, categoriesById, filterState) {
-        if (mapAvailable) {
+    LaunchedEffect(mapReady, visiblePlaces, categoriesById, filterState) {
+        if (mapReady) {
             controller.renderPlaces(visiblePlaces, categoriesById, null, filterState)
         }
     }
@@ -362,6 +370,15 @@ fun PickPlaceScreen(
     var nearDupAsk by remember {
         mutableStateOf<Triple<Boolean, PlaceEntity, Boolean>?>(null)
     }
+    // 调整坐标保存中由 ViewModel 持有：提交期间忽略重复点击，写事务不随组合/配置变化取消
+    val adjustingSave by viewModel.adjustSaving.collectAsStateWithLifecycle()
+    val adjustSaved by viewModel.adjustSaved.collectAsStateWithLifecycle()
+    LaunchedEffect(adjustSaved) {
+        if (adjustSaved) {
+            viewModel.consumeAdjustSaved()
+            onSaved()
+        }
+    }
 
     val doSave: (openEditor: Boolean, adjust: Boolean) -> Unit = { openEditor, adjust ->
         val lat = centerLat
@@ -373,17 +390,18 @@ fun PickPlaceScreen(
             val address = geoInfo?.address?.takeIf { it.isNotBlank() }
                 ?: "%.6f, %.6f".format(lat, lng) // 逆地理失败显示坐标文本，不阻塞添加（§6 S06 边界）
             if (adjust && editPlaceId != null) {
-                // 第七轮：坐标变了 → province/city 用本次逆地理结果一并刷新（拿不到则保留旧值，自愈兜底）
-                viewModel.updateCoords(
-                    editPlaceId,
-                    lat,
-                    lng,
-                    address,
-                    province = geoInfo?.provinceOrNull,
-                    city = geoInfo?.cityOrNull,
-                )
-                // 第六轮（2026-11-06）：调整模式也算「保存成功」→ 走 onSaved（清 pointed_pending 并返回）
-                onSaved()
+                if (!adjustingSave) {
+                    // 坐标变了 → province/city 用本次逆地理结果一并刷新（拿不到则保留旧值，自愈兜底）
+                    // 等待写入结果在 ViewModel 内完成：成功才关闭页面，失败留在本页由 writeEvents 提示。
+                    viewModel.saveAdjustedCoords(
+                        placeId = editPlaceId,
+                        lat = lat,
+                        lng = lng,
+                        address = address,
+                        province = geoInfo?.provinceOrNull,
+                        city = geoInfo?.cityOrNull,
+                    )
+                }
             } else {
                 viewModel.saveNew(
                     lat = lat,
@@ -473,7 +491,12 @@ fun PickPlaceScreen(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         } else {
-            MapHost(controller = controller, modifier = Modifier.fillMaxSize())
+            MapHost(
+                controller = controller,
+                modifier = Modifier.fillMaxSize(),
+                onMapCreated = { mapReady = true },
+                onMapDisposed = { mapReady = false },
+            )
 
             // 准星：位于「剩余地图区域」正中（问题 2，用户反馈 2026-10-31）。
             // P18（2026-11-02）：拖动卡片手柄期间准星冻结在原位（选点不漂移、缩放不变），
@@ -795,13 +818,20 @@ fun PickPlaceScreen(
                                 .weight(1f)
                                 .height(46.dp)
                                 .combinedClickable(
+                                    enabled = !adjustingSave,
                                     onClick = { saveAndClose(false) },
                                     onLongClick = { saveAndClose(true) },
                                 ),
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Text(
-                                    text = if (isAdjustMode) "保存位置" else "标注此地点",
+                                    text = if (adjustingSave) {
+                                        "保存中…"
+                                    } else if (isAdjustMode) {
+                                        "保存位置"
+                                    } else {
+                                        "标注此地点"
+                                    },
                                     color = Color.White,
                                     fontSize = 15.sp,
                                     fontWeight = FontWeight.SemiBold,

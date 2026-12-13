@@ -122,7 +122,7 @@ internal object StationNameTicker {
 /**
  * S31 公交导航中（方案 §三）：
  * 全屏承载导航引擎视图（步行段真引导）+ Compose 浮层（段进度条/乘车卡两形态/站序弹窗/
- * 行程分段弹窗/断链卡/坐过站卡）。初始化与生命周期照抄 NavGuideActivity 姿势（preloadNavicore 时序、
+ * 行程分段弹窗/断链卡/坐过站卡）。初始化与生命周期照抄 NavGuideActivity 姿势（navicore 先于建图加载的时序、
  * 系统 TTS 桥、图层绑定）；公交无导航引擎（官方无 NavigatorBus），段数据来自
  * RoutePlanner 公交方案（[pending] 直传，同 RoutePreviewStore 先例——折线数百点走不了 Intent）。
  *

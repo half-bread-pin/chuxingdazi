@@ -7,8 +7,10 @@ import com.visualzyzy.chuxingdazi.data.db.entity.PackingItemEntity
 import com.visualzyzy.chuxingdazi.data.db.entity.TripEntity
 import com.visualzyzy.chuxingdazi.data.repo.PackingRepository
 import com.visualzyzy.chuxingdazi.data.repo.TripRepository
+import com.visualzyzy.chuxingdazi.data.repo.VersionConflictException
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -76,17 +78,36 @@ class PackingListViewModel @Inject constructor(
         // 连续添加：先作废当前撤销条，再发起写库
         _undo.value = null
         viewModelScope.launch {
-            runCatching { packingRepository.addItem(tripId, rawName) }
-                .onSuccess { item -> if (item != null) _addedIds.tryEmit(item.id) }
-                .onFailure { _events.tryEmit("添加失败：${it.message ?: "未知错误"}") }
+            try {
+                val item = packingRepository.addItem(tripId, rawName)
+                if (item != null) _addedIds.tryEmit(item.id)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (e: Exception) {
+                _events.tryEmit("添加失败：${e.message ?: "未知错误"}")
+            }
         }
     }
 
     fun setDone(item: PackingItemEntity, done: Boolean) {
         clearUndo()
         viewModelScope.launch {
-            runCatching { packingRepository.setDone(item.id, done) }
-                .onFailure { _events.tryEmit("操作失败：${it.message ?: "未知错误"}") }
+            try {
+                // 逐条读当前版本后立即写入：连续快速勾选多条时每条各用自己的版本，
+                // 不会因为别的条目推进了版本而互相冲突；同一条目被抢先改过则报冲突、不覆盖。
+                val current = packingRepository.getById(item.id) ?: return@launch
+                packingRepository.setDoneVersioned(item.id, current.updatedAt, done)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (e: Exception) {
+                _events.tryEmit(
+                    if (e is VersionConflictException) {
+                        "物资刚被其他操作修改，这次勾选没有保存，请重试"
+                    } else {
+                        "操作失败：${e.message ?: "未知错误"}"
+                    },
+                )
+            }
         }
     }
 
@@ -95,11 +116,14 @@ class PackingListViewModel @Inject constructor(
         // 避免写库完成顺序与点击顺序相反导致撤销对象错位。
         val token = ++undoToken
         viewModelScope.launch {
-            runCatching { packingRepository.deleteItem(item.id) }
-                .onSuccess {
-                    if (token == undoToken) _undo.value = PendingUndo(item, token)
-                }
-                .onFailure { _events.tryEmit("删除失败：${it.message ?: "未知错误"}") }
+            try {
+                packingRepository.deleteItem(item.id)
+                if (token == undoToken) _undo.value = PendingUndo(item, token)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (e: Exception) {
+                _events.tryEmit("删除失败：${e.message ?: "未知错误"}")
+            }
         }
     }
 
@@ -107,8 +131,13 @@ class PackingListViewModel @Inject constructor(
         val pending = _undo.value ?: return
         _undo.value = null
         viewModelScope.launch {
-            runCatching { packingRepository.restoreItem(pending.item) }
-                .onFailure { _events.tryEmit("撤销失败：${it.message ?: "未知错误"}") }
+            try {
+                packingRepository.restoreItem(pending.item)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (e: Exception) {
+                _events.tryEmit("撤销失败：${e.message ?: "未知错误"}")
+            }
         }
     }
 

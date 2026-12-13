@@ -39,6 +39,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -58,6 +59,7 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.tencent.tencentmap.mapsdk.maps.MapView
 import com.tencent.tencentmap.mapsdk.maps.model.LatLng
+import com.visualzyzy.chuxingdazi.data.navi.NavPermissionPreflight
 import com.visualzyzy.chuxingdazi.data.tencent.OneShotLocator
 import com.visualzyzy.chuxingdazi.data.tencent.RouteMapController
 import com.visualzyzy.chuxingdazi.data.tencent.TravelMode
@@ -99,6 +101,9 @@ fun RouteScreen(
     val categories by viewModel.categories.collectAsStateWithLifecycle()
 
     val mapController = remember { RouteMapController() }
+    var mapRetryToken by remember { mutableStateOf(0) }
+    val mapState = com.visualzyzy.chuxingdazi.ui.map.rememberTencentMapState(context, mapRetryToken)
+    var mapAttached by remember(mapState) { mutableStateOf(false) }
     var showOriginPick by remember { mutableStateOf(false) }
     var showDestPick by remember { mutableStateOf(false) }
     var showNaviSheet by remember { mutableStateOf(false) }
@@ -148,6 +153,11 @@ fun RouteScreen(
         }
     }
 
+    // 导航定位权限的会话状态：是否已经申请过一次（用来区分「从未问过」与系统不再弹框），
+    // 以及当前要展示的权限说明（null = 不展示）。
+    var naviAskedBefore by rememberSaveable { mutableStateOf(false) }
+    var naviPermissionPrompt by rememberSaveable { mutableStateOf<NavPermissionPreflight.Action?>(null) }
+
     // 应用内导航：算路节点 = 起点/途经/终点（GCJ02 直传，腾讯版免转换）
     // 2026-11-21 方案 A 落地（#20 收口）：全 App 改用导航包内置地图库（官方形态）→
     // 步行/骑行走导航 SDK 自建地图、native 0x58 崩溃根因链消除（真机验证，见
@@ -178,46 +188,57 @@ fun RouteScreen(
             )
         }
     }
-    val launchInAppNavi: () -> Unit = navGuard@{
-        val o = origin
-        val d = destination
-        if (o == null || d == null) {
-            android.widget.Toast.makeText(context, "请先设置起终点", android.widget.Toast.LENGTH_SHORT).show()
-            return@navGuard
-        }
-        val fineGranted = androidx.core.content.ContextCompat.checkSelfPermission(
+
+    // 导航定位权限的设备状态：精确/粗定位是否授权、系统是否还愿意弹框、本次会话是否问过。
+    // 判定规则全在 NavPermissionPreflight（纯 Kotlin、无 Android 依赖），这里只取状态并执行动作。
+    fun naviPermissionState(): NavPermissionPreflight.State {
+        val fine = androidx.core.content.ContextCompat.checkSelfPermission(
             context,
             android.Manifest.permission.ACCESS_FINE_LOCATION,
         ) == android.content.pm.PackageManager.PERMISSION_GRANTED
-        if (!fineGranted) {
-            android.widget.Toast.makeText(context, "导航需要定位权限，请先授权定位", android.widget.Toast.LENGTH_LONG).show()
-            return@navGuard
-        }
-        // 遗留 #16（2026-11-18）：选「应用内导航」即刻预热系统 TTS 引擎——引擎 init
-        // 与算路（等 GPS fix 实测 ~9s）并行跑，引导开始播首条时通常已就绪；未就绪的
-        // 播报也有 SystemTtsBridge 的待播队列兜底补播。S31 步行段引擎播报同样走系统 TTS。
+        val coarse = androidx.core.content.ContextCompat.checkSelfPermission(
+            context,
+            android.Manifest.permission.ACCESS_COARSE_LOCATION,
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        val rationale = context.findActivityOrNull()
+            ?.shouldShowRequestPermissionRationale(android.Manifest.permission.ACCESS_FINE_LOCATION)
+            ?: false
+        return NavPermissionPreflight.State(
+            fineGranted = fine,
+            coarseGranted = coarse,
+            shouldShowRationale = rationale,
+            hasRequestedBefore = naviAskedBefore,
+        )
+    }
+
+    // 权限齐备后的实际导航启动（原「开始导航」主体）：TTS 预热 → 公交交接或引擎算路。
+    // 本段不再做权限判定，调用方先经 NavPermissionPreflight 放行。
+    val startInAppNavi: () -> Unit = naviStart@{
+        val o = origin ?: return@naviStart
+        val d = destination ?: return@naviStart
+        // 选「应用内导航」即刻预热系统 TTS 引擎：引擎初始化与算路（等 GPS fix 需数秒）
+        // 并行跑，引导开始播首条时通常已就绪；未就绪的播报由 SystemTtsBridge 的待播队列
+        // 兜底补播。步行段引擎播报同样走系统 TTS。
         com.visualzyzy.chuxingdazi.data.navi.SystemTtsBridge.preheat(context)
         if (mode == com.visualzyzy.chuxingdazi.data.tencent.TravelMode.TRANSIT) {
-            // S31 断链场景 A 预检（§3.4）：带算不出公交的段 → 进页前确认「仍要出发/取消」
+            // 断链预检：带算不出公交的段 → 进页前确认「仍要出发/取消」
             val scheme = schemes.getOrNull(selectedScheme)
             if (scheme != null && scheme.transitLegFailures.isNotEmpty()) {
                 pendingTransitBreak = scheme.transitLegFailures
             } else {
                 launchBusGuide()
             }
-            return@navGuard
+            return@naviStart
         }
-        // 2026-11-16（-5）：首次算路要等引擎拿到 GPS fix 才回包（-4 日志实测 9 秒），
-        // 无反馈的空窗被用户当成「卡顿/没反应」——点击即给提示
+        // 首次算路要等引擎拿到 GPS fix 才回包，无反馈的空窗会被当成「卡顿/没反应」，
+        // 点击即给提示。
         android.widget.Toast.makeText(
             context,
             "正在获取定位并规划导航路线，请稍候…",
             android.widget.Toast.LENGTH_LONG,
         ).show()
-        // 2026-11-17 腾讯版：算路走 navix searchRoute（请求内部串行），成功记录
-        // pendingRouteId，NavGuideActivity bindView 后 startNavigation。
-        // （2026-11-20 深夜页内算路实验已回退：序列与 non-motor tick 崩溃无关——
-        // 六连二分排除；且页内序列下驾车引导 UI 不渲染=新回归，恢复跨页形态。）
+        // 算路走 navix searchRoute（请求内部串行），成功后记录 pendingRouteId，
+        // NavGuideActivity 在 bindView 后调用 startNavigation。
         com.visualzyzy.chuxingdazi.data.navi.NaviSdk.ensureInit(
             context,
             onReady = {
@@ -242,6 +263,44 @@ fun RouteScreen(
                 android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show()
             },
         )
+    }
+
+    // 权限申请结果：授权即接着走导航（不需要用户再点一次）；仍缺权限则按判定结论
+    // 分别给简短说明（还可再问）或设置入口（系统不再弹框）。
+    val naviPermissionLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions(),
+    ) {
+        val decision = NavPermissionPreflight.evaluate(
+            naviPermissionState().copy(hasRequestedBefore = true),
+        )
+        when {
+            !decision.requiresPermission -> startInAppNavi()
+            decision.needsSettingsEntry -> naviPermissionPrompt = decision.action
+            else -> android.widget.Toast.makeText(
+                context,
+                "未获得定位权限，导航仍需要精确定位",
+                android.widget.Toast.LENGTH_LONG,
+            ).show()
+        }
+    }
+
+    val launchInAppNavi: () -> Unit = navGuard@{
+        val o = origin
+        val d = destination
+        if (o == null || d == null) {
+            android.widget.Toast.makeText(context, "请先设置起终点", android.widget.Toast.LENGTH_SHORT).show()
+            return@navGuard
+        }
+        val decision = NavPermissionPreflight.evaluate(naviPermissionState())
+        when (decision.action) {
+            NavPermissionPreflight.Action.PROCEED -> startInAppNavi()
+            NavPermissionPreflight.Action.REQUEST -> {
+                naviAskedBefore = true
+                naviPermissionLauncher.launch(decision.requestPermissions.toTypedArray())
+            }
+            // 「拒绝过一次」与「不再询问」都先给说明，区别只在按钮是「去授权」还是「去设置」
+            else -> naviPermissionPrompt = decision.action
+        }
     }
 
     val distanceLabel = schemes.getOrNull(selectedScheme)?.let { distanceText(it.distanceM) } ?: ""
@@ -269,7 +328,8 @@ fun RouteScreen(
     // P50（2026-11-03）问题5：视野适配只发生在「必要时刻」，其余情况不动相机——
     // 进入时不重置（相机恢复在 AndroidView factory 里），首次有终点时适配一次，
     // 首个算路方案到达时全览一次。规划期间用户可自由拖动，不会被拉回。
-    LaunchedEffect(origin, wayStops, destination, phase, schemes, selectedScheme, staleLine, categoriesById) {
+    LaunchedEffect(mapAttached, origin, wayStops, destination, phase, schemes, selectedScheme, staleLine, categoriesById) {
+        if (!mapAttached) return@LaunchedEffect
         val map = mapController
         map.clear()
         val scheme = schemes.getOrNull(selectedScheme)
@@ -322,7 +382,8 @@ fun RouteScreen(
 
     // P50（2026-11-03）问题5：路线页拖动/缩放只记录到 viewModel.lastCamera（内存），
     // 不写主界面的相机快照 → 规划期间自由看地图，退出后主界面原地不动
-    LaunchedEffect(Unit) {
+    LaunchedEffect(mapAttached) {
+        if (!mapAttached) return@LaunchedEffect
         mapController.setOnCameraIdle { lat, lng, zoom ->
             viewModel.lastCamera = Prefs.CameraSnapshot(lat, lng, zoom)
         }
@@ -356,50 +417,69 @@ fun RouteScreen(
 
     Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         // 地图
-        val mapView = com.visualzyzy.chuxingdazi.ui.map.rememberTencentMapView(context)
-        if (mapView == null) {
-            Text(
-                text = "地图引擎不可用",
-                modifier = Modifier.align(Alignment.Center),
-            )
-        } else {
-            AndroidView(
-                modifier = Modifier.fillMaxSize(),
-                factory = {
-                    // 腾讯版：SDK 缩放控件在 RouteMapController.attach 内关（uiSettings）
-                    mapController.attach(mapView)
-                    // P50（2026-11-03）问题5：每次 MapView 新建（含子页返回）都恢复相机——
-                    // 优先本页记录（规划期间拖动过的位置），否则主界面快照（进入时地图不变化）。
-                    // 只恢复不落盘：路线页的相机改动只存 viewModel.lastCamera，不影响主界面。
-                    scope.launch {
-                        val cam = viewModel.lastCamera
-                            ?: Prefs.cameraSnapshot(context)
-                        cam?.let { mapController.moveToImmediate(it.lat, it.lng, it.zoom) }
-                    }
-                    mapView
-                },
-            )
-            // 遗留 #19 修复（2026-11-18）：S10 是全项目唯一没转发生命周期事件的裸 MapView 宿主
-            //（S03 走 MapHost、S26=决策 #108、S30=决策 #112 都已带 observer）——腾讯 MapView
-            // 收不到 ON_RESUME 不启动渲染管线，表现为「地图区画面纯色，起终点标记与路线线
-            // 均不出、方案方块/预览/开始导航正常」，与 key 无关（同 build 同 manifest 下 S03
-            // 渲染完好）。补 onStart/onResume/onPause/onStop 转发（照 MapHost/S30 同款写法）。
-            val mapLifecycle = androidx.compose.ui.platform.LocalLifecycleOwner.current.lifecycle
-            androidx.compose.runtime.DisposableEffect(mapLifecycle) {
-                val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
-                    when (event) {
-                        androidx.lifecycle.Lifecycle.Event.ON_START -> runCatching { mapView.onStart() }
-                        androidx.lifecycle.Lifecycle.Event.ON_RESUME -> runCatching { mapView.onResume() }
-                        androidx.lifecycle.Lifecycle.Event.ON_PAUSE -> runCatching { mapView.onPause() }
-                        androidx.lifecycle.Lifecycle.Event.ON_STOP -> runCatching { mapView.onStop() }
-                        else -> Unit
-                    }
+        when (val state = mapState) {
+            is com.visualzyzy.chuxingdazi.ui.map.TencentMapState.Loading -> {
+                Box(modifier = Modifier.fillMaxSize())
+            }
+
+            is com.visualzyzy.chuxingdazi.ui.map.TencentMapState.Failed -> {
+                Column(
+                    modifier = Modifier.align(Alignment.Center),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Text(text = "地图引擎不可用")
+                    Text(
+                        text = "重试",
+                        color = Primary,
+                        modifier = Modifier
+                            .clickable { mapRetryToken++ }
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                    )
                 }
-                mapLifecycle.addObserver(observer)
-                onDispose {
-                    mapLifecycle.removeObserver(observer)
-                    mapController.detach()
-                    runCatching { mapView.onDestroy() }
+            }
+
+            is com.visualzyzy.chuxingdazi.ui.map.TencentMapState.Ready -> {
+                val mapView = state.mapView
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = {
+                        // 腾讯版：SDK 缩放控件在 RouteMapController.attach 内关（uiSettings）
+                        mapController.attach(mapView)
+                        com.visualzyzy.chuxingdazi.ui.map.registerTencentMapDetachHook(
+                            mapView,
+                            mapController::detach,
+                        )
+                        // 每次 MapView 新建（含子页返回）都恢复相机：优先本页记录（规划期间
+                        // 拖动过的位置），否则主界面快照。只恢复不落盘：路线页的相机改动只存
+                        // viewModel.lastCamera，不影响主界面。
+                        scope.launch {
+                            val cam = viewModel.lastCamera
+                                ?: Prefs.cameraSnapshot(context)
+                            cam?.let { mapController.moveToImmediate(it.lat, it.lng, it.zoom) }
+                        }
+                        mapView
+                    },
+                )
+                // 腾讯 MapView 必须转发 onStart/onResume/onPause/onStop 生命周期事件；
+                // 收不到 ON_RESUME 不启动渲染管线，地图区画面纯色、起终点标记与路线线均不出。
+                val mapLifecycle = androidx.compose.ui.platform.LocalLifecycleOwner.current.lifecycle
+                androidx.compose.runtime.DisposableEffect(mapLifecycle, mapView) {
+                    val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+                        when (event) {
+                            androidx.lifecycle.Lifecycle.Event.ON_START -> runCatching { mapView.onStart() }
+                            androidx.lifecycle.Lifecycle.Event.ON_RESUME -> runCatching { mapView.onResume() }
+                            androidx.lifecycle.Lifecycle.Event.ON_PAUSE -> runCatching { mapView.onPause() }
+                            androidx.lifecycle.Lifecycle.Event.ON_STOP -> runCatching { mapView.onStop() }
+                            else -> Unit
+                        }
+                    }
+                    mapLifecycle.addObserver(observer)
+                    mapAttached = true
+                    onDispose {
+                        mapAttached = false
+                        mapLifecycle.removeObserver(observer)
+                        com.visualzyzy.chuxingdazi.ui.map.destroyTencentMapView(mapView)
+                    }
                 }
             }
         }
@@ -1019,6 +1099,61 @@ fun RouteScreen(
                 },
             )
         }
+
+        // 导航定位权限说明：拒绝过一次 → 先解释再申请；系统不再弹框 → 只给说明与「去设置」。
+        // 两者共用同一个弹窗，区别在按钮与是否还能拉起系统授权框。
+        naviPermissionPrompt?.let { action ->
+            val settingsOnly = action == NavPermissionPreflight.Action.SHOW_DENIED_EXPLANATION
+            AlertDialog(
+                onDismissRequest = { naviPermissionPrompt = null },
+                title = {
+                    Text(
+                        text = if (settingsOnly) "定位权限已关闭" else "导航需要定位权限",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                },
+                text = {
+                    Text(
+                        text = if (settingsOnly) {
+                            "系统不会再弹出授权框。请到系统设置 → 权限中打开「定位」，回到这里再点一次「开始导航」。"
+                        } else {
+                            "应用内导航需要精确定位来计算路线和判断偏航。接下来会请求定位权限，请选择「使用应用期间允许」并启用精确位置。"
+                        },
+                        fontSize = 13.sp,
+                    )
+                },
+                confirmButton = {
+                    Text(
+                        text = if (settingsOnly) "去设置" else "去授权",
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .clickable {
+                                naviPermissionPrompt = null
+                                if (settingsOnly) {
+                                    openAppPermissionSettings(context)
+                                } else {
+                                    naviAskedBefore = true
+                                    naviPermissionLauncher.launch(
+                                        NavPermissionPreflight.REQUESTED_PERMISSIONS.toTypedArray(),
+                                    )
+                                }
+                            }
+                            .padding(8.dp),
+                    )
+                },
+                dismissButton = {
+                    Text(
+                        text = if (settingsOnly) "知道了" else "取消",
+                        color = Color(0xFF8A93A3),
+                        modifier = Modifier
+                            .clickable { naviPermissionPrompt = null }
+                            .padding(8.dp),
+                    )
+                },
+            )
+        }
     }
 }
 
@@ -1239,4 +1374,24 @@ private fun parseRouteColor(hex: String?): Int = try {
     android.graphics.Color.parseColor(hex ?: "#5B8DEF")
 } catch (e: Exception) {
     0xFF5B8DEF.toInt()
+}
+
+/** 打开本应用在系统设置里的权限页（与设置页「定位权限」行同一入口）。 */
+private fun openAppPermissionSettings(context: android.content.Context) {
+    runCatching {
+        context.startActivity(
+            android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                .setData(android.net.Uri.parse("package:${context.packageName}")),
+        )
+    }
+}
+
+/** Compose 拿到的 Context 可能是包装过的，逐层解包才能向系统询问「是否还愿意弹授权框」。 */
+private fun android.content.Context.findActivityOrNull(): android.app.Activity? {
+    var current: android.content.Context? = this
+    while (current is android.content.ContextWrapper) {
+        if (current is android.app.Activity) return current
+        current = current.baseContext
+    }
+    return null
 }

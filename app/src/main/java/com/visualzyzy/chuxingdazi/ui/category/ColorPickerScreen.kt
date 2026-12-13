@@ -128,17 +128,11 @@ fun ColorPickerScreen(
     var hue by remember { mutableStateOf(0f) }
     var sat by remember { mutableStateOf(0.75f) }
     var value by remember { mutableStateOf(0.8f) }
-    var initialized by remember { mutableStateOf(false) }
 
-    // 从分类现有颜色（或草稿初始色）初始化 HSV
-    LaunchedEffect(self?.id, viewModel.draftInitialHex) {
-        val initHex = when {
-            self != null -> self.color
-            viewModel.isDraft && viewModel.draftInitialHex.isNotBlank() -> viewModel.draftInitialHex
-            else -> null
-        }
-        if (initHex != null) {
-            ColorMath.parseOrNull(initHex)?.let { argb ->
+    val initialHex = if (viewModel.isDraft) viewModel.draftInitialHex else self?.color
+    LaunchedEffect(initialHex) {
+        if (initialHex != null) {
+            ColorMath.parseOrNull(initialHex)?.let { argb ->
                 val hsv = FloatArray(3)
                 android.graphics.Color.colorToHSV(argb, hsv)
                 hue = hsv[0]
@@ -146,7 +140,6 @@ fun ColorPickerScreen(
                 value = hsv[2]
             }
         }
-        initialized = true
     }
 
     val currentColor = Color(android.graphics.Color.HSVToColor(floatArrayOf(hue, sat, value)))

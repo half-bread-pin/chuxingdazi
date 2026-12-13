@@ -145,6 +145,12 @@ fun TripTimelineScreen(
             android.widget.Toast.makeText(toastContext, msg, android.widget.Toast.LENGTH_SHORT).show()
         }
     }
+    // 写入冲突/失败提示：冲突只说明“刚被其他操作修改，请重试”，界面已刷新到最新状态。
+    LaunchedEffect(Unit) {
+        viewModel.writeEvents.collect { msg ->
+            android.widget.Toast.makeText(toastContext, msg, android.widget.Toast.LENGTH_SHORT).show()
+        }
+    }
 
     // 第十六轮（2026-11-14）：未定日期行程不再虚构「今天起的 7 天」——
     // 无日期且无安排 = 空态（「选定这几天」是唯一入口）；有日期 = 正常轴；
@@ -255,6 +261,7 @@ fun TripTimelineScreen(
                 createdAt = now,
                 updatedAt = now,
             ),
+            expectedScheduleUpdatedAt = null,
         ) { ok, err ->
             android.widget.Toast.makeText(
                 toastContext,
@@ -891,9 +898,11 @@ fun TripTimelineScreen(
                 initialStartMin = 9 * 60,
                 initialEndMin = 11 * 60,
                 allSchedules = schedules,
-                onSave = { entity, onResult -> viewModel.saveSchedule(entity, onResult) },
+                onSave = { entity, onResult ->
+                    viewModel.saveSchedule(entity, row.schedule.updatedAt, onResult)
+                },
                 onRemove = {
-                    viewModel.removeSchedule(row.schedule.id)
+                    viewModel.removeSchedule(row.schedule.id, row.schedule.updatedAt)
                     editTarget = null
                 },
                 // 第二十五轮（2026-11-14）：「再安排一段」从长按菜单挪进 S15 编辑面板
@@ -936,7 +945,7 @@ fun TripTimelineScreen(
                 initialEndMin = defaults.second,
                 allSchedules = schedules,
                 onSave = { entity, onResult ->
-                    viewModel.saveSchedule(entity) { ok, err ->
+                    viewModel.saveSchedule(entity, expectedScheduleUpdatedAt = null) { ok, err ->
                         onResult(ok, err)
                         if (ok) advanceWizard()
                     }
@@ -972,7 +981,9 @@ fun TripTimelineScreen(
                 initialEndMin = 10 * 60,
                 emptyTime = true,
                 allSchedules = schedules,
-                onSave = { entity, onResult -> viewModel.saveSchedule(entity, onResult) },
+                onSave = { entity, onResult ->
+                    viewModel.saveSchedule(entity, expectedScheduleUpdatedAt = null, onDone = onResult)
+                },
                 onRemove = null,
                 onClose = { duplicateTarget = null },
             )

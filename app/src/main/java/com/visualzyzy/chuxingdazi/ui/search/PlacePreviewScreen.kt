@@ -122,6 +122,8 @@ fun PlacePreviewScreen(
     val mapAvailable = !ak.isNullOrBlank() && TencentSdk.isInitialized && lat != null && lng != null
 
     val controller = remember { MapController(context) }
+    // MapView 实际挂载就绪（MapHost 异步预载完成后）：定位/标记渲染 effect 以此为 key。
+    var mapReady by remember { mutableStateOf(false) }
     // P77 AOI 精准包裹：腾讯 Android SDK 无 AOI 面检索能力 → 按用户约定「做不到精准包裹就不画框」，
     // S05b 只保留落点标记 + 库内点位渲染（2026-11-17 腾讯版，原 AoiSearcher 随百度版删除）。
     // 2026-11-19：添加浮层整体改独立页 s05_add_point——本页不再持有任何添加表单状态。
@@ -130,15 +132,15 @@ fun PlacePreviewScreen(
     var mapAreaHeightPx by remember { mutableIntStateOf(0) }
 
     // 地图就绪：定位到结果点 + 落标记（AOI 面无对应能力，不画框）
-    LaunchedEffect(mapAvailable) {
-        if (!mapAvailable || lat == null || lng == null) return@LaunchedEffect
+    LaunchedEffect(mapReady) {
+        if (!mapReady || lat == null || lng == null) return@LaunchedEffect
         controller.moveToImmediate(lat, lng, 17f)
         controller.showTempMarker(lat, lng, item.name)
     }
 
     // 第六轮：已有点位标记渲染（筛选联动；临时标记是独立覆盖物，不受影响）
-    LaunchedEffect(mapAvailable, visiblePlaces, categoriesById, filterState) {
-        if (mapAvailable) {
+    LaunchedEffect(mapReady, visiblePlaces, categoriesById, filterState) {
+        if (mapReady) {
             controller.renderPlaces(visiblePlaces, categoriesById, null, filterState)
         }
     }
@@ -159,10 +161,10 @@ fun PlacePreviewScreen(
     }
 
     // 点击点位临时标记（标记点.png）：地图就绪才画；取消/切回 → 移除
-    LaunchedEffect(tapped, mapAvailable) {
+    LaunchedEffect(tapped, mapReady) {
         if (tapped == null) {
             controller.clearTappedMarker()
-        } else if (mapAvailable) {
+        } else if (mapReady) {
             controller.showTappedMarker(tapped!!.lat, tapped!!.lng)
         }
     }
@@ -279,7 +281,12 @@ fun PlacePreviewScreen(
                 .onGloballyPositioned { mapAreaHeightPx = it.size.height },
         ) {
             if (mapAvailable && lat != null && lng != null) {
-                MapHost(controller = controller, modifier = Modifier.fillMaxSize())
+                MapHost(
+                    controller = controller,
+                    modifier = Modifier.fillMaxSize(),
+                    onMapCreated = { mapReady = true },
+                    onMapDisposed = { mapReady = false },
+                )
             } else {
                 Text(
                     text = "地图不可用，请先配置 AK",

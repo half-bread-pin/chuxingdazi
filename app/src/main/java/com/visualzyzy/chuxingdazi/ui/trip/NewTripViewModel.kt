@@ -5,13 +5,17 @@ import androidx.lifecycle.viewModelScope
 import com.visualzyzy.chuxingdazi.data.db.entity.CategoryEntity
 import com.visualzyzy.chuxingdazi.data.db.entity.PlaceEntity
 import com.visualzyzy.chuxingdazi.data.repo.CategoryRepository
+import com.visualzyzy.chuxingdazi.data.repo.InitialTripSchedule
 import com.visualzyzy.chuxingdazi.data.repo.PlaceRepository
 import com.visualzyzy.chuxingdazi.data.repo.TripRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import java.time.LocalDate
 import javax.inject.Inject
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -25,9 +29,14 @@ class NewTripViewModel @Inject constructor(
     val places: StateFlow<List<PlaceEntity>> =
         placeRepository.observeAll().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    /** 第九轮：S24 选点浮层的搜索需要分类（多模式搜索的「分类」模式）。 */
+    /** 选点时支持按分类搜索。 */
     val categories: StateFlow<List<CategoryEntity>> =
         categoryRepository.observeAll().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val _isCreating = MutableStateFlow(false)
+    val isCreating = _isCreating.asStateFlow()
+    private val _creationError = MutableStateFlow<String?>(null)
+    val creationError = _creationError.asStateFlow()
 
     fun create(
         name: String,
@@ -37,38 +46,32 @@ class NewTripViewModel @Inject constructor(
         placeTimes: Map<String, Pair<Int, Int>> = emptyMap(),
         onCreated: (String) -> Unit,
     ) {
+        if (!_isCreating.compareAndSet(expect = false, update = true)) return
+        _creationError.value = null
         viewModelScope.launch {
-            val trip = tripRepository.create(
-                name = name,
-                startDate = startDate?.toString(),
-                endDate = endDate?.toString(),
-                initialPlaceIds = placeIds.toList(),
-            )
-            // P31（2026-11-02）：创建时已设置完整时间的点位直接落成安排（startMin/endMin 由 UI 算好）；
-            // 结束跨天按 §5.3 约定存 end_min > 1440。没给时间的点位留在待安排池。
-            if (startDate != null && placeTimes.isNotEmpty()) {
-                val now = System.currentTimeMillis()
-                placeTimes.forEach { (placeId, range) ->
-                    val (startMin, endMin) = range
-                    // 第九轮：0 分钟安排（开始=结束）允许；只有 end<start 才视为无效
-                    if (endMin < startMin) return@forEach
-                    runCatching {
-                        tripRepository.addSchedule(
-                            com.visualzyzy.chuxingdazi.data.db.entity.ScheduleEntity(
-                                id = java.util.UUID.randomUUID().toString(),
-                                tripId = trip.id,
-                                placeId = placeId,
-                                planDate = startDate.toString(),
-                                startMin = startMin,
-                                endMin = endMin,
-                                createdAt = now,
-                                updatedAt = now,
-                            ),
-                        )
+            try {
+                val trip = try {
+                    // 没有开始日期或没有填齐时间的点位进入待安排池。
+                    val initialSchedules = if (startDate == null) emptyList() else placeTimes.map { (placeId, range) ->
+                        InitialTripSchedule(placeId, range.first, range.second)
                     }
+                    tripRepository.create(
+                        name = name,
+                        startDate = startDate?.toString(),
+                        endDate = endDate?.toString(),
+                        initialPlaceIds = placeIds.toList(),
+                        initialSchedules = initialSchedules,
+                    )
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Exception) {
+                    _creationError.value = "行程未创建，输入已保留，请重试"
+                    return@launch
                 }
+                onCreated(trip.id)
+            } finally {
+                _isCreating.value = false
             }
-            onCreated(trip.id)
         }
     }
 }

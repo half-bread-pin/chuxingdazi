@@ -22,14 +22,16 @@ import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-/** S13 设置（§6 S13）。 */
+/** S13 设置。 */
 @HiltViewModel
 class SettingsViewModel @Inject constructor(
     private val backupManager: BackupManager,
     private val placeRepository: PlaceRepository,
-    /** 省-市行政区划（2026-11-17 腾讯版新需求：「更新行政区划数据」按钮 + 进度弹窗）。 */
+    /** 省-市行政区划（「更新行政区划数据」按钮 + 进度弹窗）。 */
     val districtRepository: com.visualzyzy.chuxingdazi.data.region.DistrictRepository,
 ) : ViewModel() {
 
@@ -39,9 +41,15 @@ class SettingsViewModel @Inject constructor(
     val locPerm = MutableStateFlow(LocPerm.DENIED)
     val noticeEnabled = MutableStateFlow(true)
     val naviVoiceSystem = MutableStateFlow(true)
-    // P61（2026-11-03）问题22：软件显示配色（Prefs.THEME_SYSTEM / THEME_LIGHT / THEME_DARK）
+    // 允许其他 AI 应用经 AppFunctions 调用本应用功能（默认关闭；S13「AI 控制」卡片）
+    val aiControlEnabled = MutableStateFlow(false)
+    // AI 控制开关写盘期间为 true：界面禁用开关并忽略重复点击，避免按旧状态重复提交
+    val aiControlBusy = MutableStateFlow(false)
+    // 导航说明开关写盘期间为 true：界面禁用开关并忽略重复点击，避免快速连点丢失取反
+    val noticeBusy = MutableStateFlow(false)
+    // 软件显示配色（Prefs.THEME_SYSTEM / THEME_LIGHT / THEME_DARK）
     val themeMode = MutableStateFlow(Prefs.THEME_SYSTEM)
-    // P76（2026-11-05）：「标记管理」行的点位总数角标
+    // 「标记管理」行的点位总数角标
     val placeCount = placeRepository.observeAll()
         .map { it.size }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
@@ -50,7 +58,23 @@ class SettingsViewModel @Inject constructor(
     val importDone = MutableStateFlow<ImportReport?>(null)
     val message = MutableStateFlow<String?>(null)
 
-    /** 「更新行政区划数据」状态机（2026-11-17）：0 空闲 → 1 确认框 → 2 更新中 → 3 完成（2 秒自关）。 */
+    /** 设置读取与写入共用的串行锁：refresh 与各开关写入不会交错覆盖状态。 */
+    private val settingsMutex = Mutex()
+
+    /** 单测可注入的 AI 控制读写边界，默认直接访问 Prefs。 */
+    internal var aiControlReader: suspend (Context) -> Boolean = { ctx ->
+        Prefs.aiControlEnabled(ctx).firstOrNull() ?: false
+    }
+    internal var aiControlWriter: suspend (Context, Boolean) -> Unit = { ctx, enabled ->
+        Prefs.setAiControlEnabled(ctx, enabled)
+    }
+
+    /** 单测可注入的导航说明开关读写边界，默认直接访问 Prefs。 */
+    internal var noticeWriter: suspend (Context, Boolean) -> Unit = { ctx, enabled ->
+        Prefs.setS20NoticeSeen(ctx, !enabled)
+    }
+
+    /** 「更新行政区划数据」状态机：0 空闲 → 1 确认框 → 2 更新中 → 3 完成（2 秒自关）。 */
     val districtDialogStep = MutableStateFlow(0)
     val districtProgress = districtRepository.progress
     val districtFinished = districtRepository.justFinished
@@ -87,14 +111,17 @@ class SettingsViewModel @Inject constructor(
 
     fun refresh(context: Context) {
         val app = context.applicationContext
-        viewModelScope.launch {
-            val key = Prefs.sdkKey(app).firstOrNull()
-            akConfigured.value = !key.isNullOrBlank()
-            noticeEnabled.value = !(Prefs.s20NoticeSeen(app).firstOrNull() ?: false)
-            naviVoiceSystem.value = Prefs.naviVoiceSystem(app).firstOrNull() ?: true
-            themeMode.value = Prefs.appThemeMode(app).firstOrNull() ?: Prefs.THEME_SYSTEM
-        }
         locPerm.value = readLocPerm(app)
+        viewModelScope.launch {
+            settingsMutex.withLock {
+                val key = Prefs.sdkKey(app).firstOrNull()
+                akConfigured.value = !key.isNullOrBlank()
+                noticeEnabled.value = !(Prefs.s20NoticeSeen(app).firstOrNull() ?: false)
+                naviVoiceSystem.value = Prefs.naviVoiceSystem(app).firstOrNull() ?: true
+                themeMode.value = Prefs.appThemeMode(app).firstOrNull() ?: Prefs.THEME_SYSTEM
+                aiControlEnabled.value = aiControlReader(app)
+            }
+        }
     }
 
     fun readLocPerm(context: Context): LocPerm {
@@ -106,8 +133,8 @@ class SettingsViewModel @Inject constructor(
                 app, Manifest.permission.ACCESS_COARSE_LOCATION,
             ) == PackageManager.PERMISSION_GRANTED
         if (!granted) return LocPerm.DENIED
-        // P82（2026-11-05）：isProviderEnabled 在 LineageOS 等 ROM 上 location_mode=0 时
-        // NETWORK_PROVIDER 仍返回 true → SERVICE_OFF 判不出来。改读 LOCATION_MODE（跨 ROM 一致）。
+        // isProviderEnabled 在 LineageOS 等 ROM 上 location_mode=0 时
+        // NETWORK_PROVIDER 仍返回 true → SERVICE_OFF 判不出来，因此用 LOCATION_MODE 判断（跨 ROM 一致）。
         val locationMode = try {
             android.provider.Settings.Secure.getInt(
                 app.contentResolver, android.provider.Settings.Secure.LOCATION_MODE,
@@ -121,17 +148,56 @@ class SettingsViewModel @Inject constructor(
     }
 
     fun setNotice(context: Context, enabled: Boolean) {
+        if (noticeBusy.value) return
+        noticeBusy.value = true
         viewModelScope.launch {
-            Prefs.setS20NoticeSeen(context.applicationContext, !enabled)
-            noticeEnabled.value = enabled
+            try {
+                settingsMutex.withLock {
+                    persistThenCommit(
+                        write = { noticeWriter(context.applicationContext, enabled) },
+                        commit = { noticeEnabled.value = enabled },
+                        onFailure = { message.value = "设置失败，请重试" },
+                    )
+                }
+            } finally {
+                noticeBusy.value = false
+            }
         }
     }
 
-    /** P61（2026-11-03）问题22：软件显示配色（system/light/dark）。 */
-    fun setThemeMode(context: Context, mode: String) {
-        themeMode.value = mode
+    /**
+     * 「启用 AI 控制」：先写 DataStore，写成功才更新界面上的开关；写失败时开关保持原位并提示。
+     * AppFunctions 入口每次调用都重新读 DataStore，界面显示「开」而存储里是「关」会让 AI 调用
+     * 一直被拒，所以不能先改界面再补写。
+     */
+    fun setAiControl(context: Context, enabled: Boolean) {
+        if (aiControlBusy.value) return
+        aiControlBusy.value = true
         viewModelScope.launch {
-            Prefs.saveAppThemeMode(context.applicationContext, mode)
+            try {
+                settingsMutex.withLock {
+                    persistThenCommit(
+                        write = { aiControlWriter(context.applicationContext, enabled) },
+                        commit = { aiControlEnabled.value = enabled },
+                        onFailure = { message.value = "设置失败，请重试" },
+                    )
+                }
+            } finally {
+                aiControlBusy.value = false
+            }
+        }
+    }
+
+    /** 软件显示配色（system/light/dark）。 */
+    fun setThemeMode(context: Context, mode: String) {
+        viewModelScope.launch {
+            settingsMutex.withLock {
+                persistThenCommit(
+                    write = { Prefs.saveAppThemeMode(context.applicationContext, mode) },
+                    commit = { themeMode.value = mode },
+                    onFailure = { message.value = "设置失败，请重试" },
+                )
+            }
         }
     }
 
@@ -149,7 +215,7 @@ class SettingsViewModel @Inject constructor(
         }
     }
 
-    // ---- 第十六轮：导入冲突预览（确认前列出将新增 / 同 ID 冲突 / 本地独有）----
+    // ---- 导入冲突预览（确认前列出将新增 / 同 ID 冲突 / 本地独有）----
 
     val importPreview = MutableStateFlow<com.visualzyzy.chuxingdazi.data.backup.ImportPreview?>(null)
     private var pendingImportText: String? = null
@@ -237,11 +303,33 @@ class SettingsViewModel @Inject constructor(
                 info.signingInfo?.apkContentsSigners ?: return null
             } else {
                 @Suppress("DEPRECATION")
-                context.packageManager.getPackageInfo(pkg, PackageManager.GET_SIGNATURES).signatures
+                // signatures 在 API 37 stubs 标为 @Nullable，与其他分支一致按 null 返回。
+                context.packageManager.getPackageInfo(pkg, PackageManager.GET_SIGNATURES).signatures ?: return null
             }
             val md = MessageDigest.getInstance("SHA1")
             val digest = md.digest(signatures.first().toByteArray())
             digest.joinToString(":") { "%02X".format(it) }
         }.getOrNull()
+    }
+}
+
+/**
+ * 设置项落盘的固定顺序：先写入持久化，成功后才更新界面状态；写入失败时界面保持原值并回报失败。
+ *
+ * 顺序不能反：读取方每次都从持久化取值，先改界面而写入失败会出现「界面显示已改、实际没改」。
+ * 协程取消不是写入失败，照常上抛。
+ */
+internal suspend fun persistThenCommit(
+    write: suspend () -> Unit,
+    commit: () -> Unit,
+    onFailure: (Exception) -> Unit,
+) {
+    try {
+        write()
+        commit()
+    } catch (cancel: kotlinx.coroutines.CancellationException) {
+        throw cancel
+    } catch (error: Exception) {
+        onFailure(error)
     }
 }

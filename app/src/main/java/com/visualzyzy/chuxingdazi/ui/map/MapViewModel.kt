@@ -11,13 +11,18 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import com.visualzyzy.chuxingdazi.data.repo.DeleteImpact
 import com.visualzyzy.chuxingdazi.data.repo.PlaceRepository
 import com.visualzyzy.chuxingdazi.data.repo.CategoryRepository
+import com.visualzyzy.chuxingdazi.data.repo.VersionConflictException
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /** S03 主地图的数据层接入（M3）。 */
 @HiltViewModel
@@ -86,9 +91,36 @@ class MapViewModel @Inject constructor(
         regionHealer.kick()
     }
 
+    /** 一次性提示（到访切换被版本守卫拒绝等），屏层收 Toast。 */
+    private val _writeEvents = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val writeEvents = _writeEvents.asSharedFlow()
+
     /** 长按地图 = 进入 S06 选点（M4 起）；M3 的 quickAddPlace 已无调用方，第十六轮删除。 */
+    private val toggleVisitedMutex = Mutex()
+
     fun toggleVisited(place: PlaceEntity) {
-        viewModelScope.launch { placeRepository.setVisited(place.id, !place.visited) }
+        viewModelScope.launch {
+            toggleVisitedMutex.withLock {
+                val current = placeRepository.getById(place.id)
+                if (current == null) {
+                    _writeEvents.tryEmit("点位已被删除，到访状态没有保存")
+                    return@withLock
+                }
+                // 读当前版本后立即带版本写入；同一点位切换在锁内串行，连续点击按顺序切换而非
+                // 读同一旧版本后互撞版本冲突。被其它操作抢先时由仓储事务拒绝，只提示不覆盖。
+                val now = System.currentTimeMillis()
+                val target = !current.visited
+                try {
+                    placeRepository.updateVersioned(place.id, current.updatedAt) {
+                        it.copy(visited = target, visitedAt = if (target) now else null)
+                    }
+                } catch (e: VersionConflictException) {
+                    _writeEvents.tryEmit("点位刚被其他操作修改，到访状态没有保存，请重试")
+                } catch (e: IllegalArgumentException) {
+                    _writeEvents.tryEmit("点位已被删除，到访状态没有保存")
+                }
+            }
+        }
     }
 
     fun deletePlace(placeId: String) {

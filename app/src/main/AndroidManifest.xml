@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -128,6 +129,16 @@
             android:configChanges="orientation|screenSize|keyboardHidden|mcc|mnc|locale|touchscreen|keyboard|navigation|uiMode|screenLayout|smallestScreenSize|fontScale|density|layoutDirection"
             android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen" />
 
+        <!-- AppFunctions 导航交接跳板（P4-D2）：exported=false，只接受本应用 PendingIntent。
+             透明无界面；singleTop 防重复实例；不进入最近任务。 -->
+        <activity
+            android:name=".ui.navi.AppFunctionHandoffActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTop"
+            android:configChanges="orientation|screenSize|keyboardHidden|uiMode|density|fontScale"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
         <!-- 备份文件分享（S13） -->
         <provider
             android:name="androidx.core.content.FileProvider"
@@ -138,5 +149,30 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths" />
         </provider>
+
+        <!-- AppFunctions 服务：KSP 生成的 ChuxingAppFunctionService 继承抽象基类。
+             安全性来自签名级 BIND_APP_FUNCTION_SERVICE 权限，所以 exported 必须为 true。
+             enabled 由 values / values-v36 的 bool 控制：API 36 以下不启用。 -->
+        <service
+            android:name=".appfunctions.ChuxingAppFunctionService"
+            android:permission="android.permission.BIND_APP_FUNCTION_SERVICE"
+            android:exported="true"
+            android:enabled="@bool/enablePlatformAppFunctionService"
+            tools:targetApi="36">
+            <property
+                android:name="android.app.appfunctions.schema"
+                android:value="app_functions_schema.xsd" />
+            <property
+                android:name="android.app.appfunctions.v2"
+                android:value="chuxing_app_function_service.xml" />
+            <intent-filter>
+                <action android:name="android.app.appfunctions.AppFunctionService" />
+            </intent-filter>
+        </service>
+
+        <!-- 应用级函数元数据（总体说明）。函数级契约在 KDoc 里。 -->
+        <property
+            android:name="android.app.appfunctions.app_metadata"
+            android:resource="@xml/app_metadata" />
     </application>
 </manifest>

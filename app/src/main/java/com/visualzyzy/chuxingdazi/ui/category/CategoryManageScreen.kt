@@ -38,11 +38,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -58,12 +56,10 @@ import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.visualzyzy.chuxingdazi.data.db.entity.CategoryEntity
+import com.visualzyzy.chuxingdazi.data.model.FieldDef
 import com.visualzyzy.chuxingdazi.data.model.FieldSchemaCodec
-import com.visualzyzy.chuxingdazi.data.model.IconCatalog
 import com.visualzyzy.chuxingdazi.ui.common.IconGridSections
-import com.visualzyzy.chuxingdazi.ui.theme.Primary
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.launch
 
 /**
  * S09 分类管理（§6 S09）：列表 + 底部编辑面板（名称/40 图标网格/颜色→S18/字段只读/删除）。
@@ -79,62 +75,40 @@ import kotlinx.coroutines.launch
 @Composable
 fun CategoryManageScreen(
     onClose: () -> Unit,
-    onPickColor: (categoryId: String) -> Unit,
-    draftColorFlow: StateFlow<String>? = null, // S18 草稿模式回传的颜色（经 savedStateHandle）
-    onConsumeDraftColor: () -> Unit = {},
-    onPickDraftColor: (initialHex: String) -> Unit = {}, // 草稿调色：S18 带 initial 色打开，回传不落库
+    draftColorFlow: StateFlow<String>,
+    onConsumeDraftColor: () -> Unit,
+    onPickDraftColor: (categoryId: String?, initialHex: String) -> Unit,
 ) {
-    val context = LocalContext.current
     val viewModel: CategoryManageViewModel = hiltViewModel()
-    val scope = rememberCoroutineScope()
 
     val categories by viewModel.categories.collectAsStateWithLifecycle()
     val places by viewModel.places.collectAsStateWithLifecycle()
-    val editingId by viewModel.editingId.collectAsStateWithLifecycle()
-    val draft by viewModel.draft.collectAsStateWithLifecycle()
+    val editor by viewModel.editor.collectAsStateWithLifecycle()
+    val draft = editor
+    val baseline = draft?.baseline
+    val conflict = draft?.issue as? CategoryEditorIssue.Conflict
+    var showDeleteConfirm by remember(baseline) { mutableStateOf(false) }
+    var nameConflict by remember(baseline, draft?.name) { mutableStateOf(false) }
+    var showAddFieldDialog by remember(baseline) { mutableStateOf(false) }
+    var pendingDeleteField by remember(baseline) { mutableStateOf<FieldDef?>(null) }
 
-    val editing = categories.firstOrNull { it.id == editingId }
-    // 面板主体：编辑已有 = categories 里那条；新建 = 未落库草稿
-    val panelCat: CategoryEntity? = editing ?: draft
-    val isCreating = panelCat != null && draft != null
-    val inputKey = editingId ?: (draft?.let { CategoryManageViewModel.DRAFT_ID } ?: null)
-
-    var nameInput by remember(inputKey) { mutableStateOf(panelCat?.name.orEmpty()) }
-    var iconKeyInput by remember(inputKey) { mutableStateOf(panelCat?.iconKey ?: "other_point") }
-    var showDeleteConfirm by remember { mutableStateOf(false) }
-    var nameConflict by remember { mutableStateOf(false) }
-    // 模板字段编辑态（字段模板升级 §3.4，2026-11-21）：面板本地保存，点「保存」统一落库；
-    // 删除在落库时同事务清该分类全部点位的对应值（孤儿清理，repo.updateTemplateSchema）
-    var panelSchemaJson by remember(inputKey) { mutableStateOf(panelCat?.fieldSchema ?: "[]") }
-    var showAddFieldDialog by remember { mutableStateOf(false) }
-    var pendingDeleteField by remember { mutableStateOf<com.visualzyzy.chuxingdazi.data.model.FieldDef?>(null) }
-
-    // S18 草稿模式回传的颜色 → 写回草稿（不落库，直到点「保存」）
-    val draftColor = draftColorFlow?.collectAsStateWithLifecycle(initialValue = "")?.value
+    val draftColor by draftColorFlow.collectAsStateWithLifecycle()
     LaunchedEffect(draftColor) {
-        if (!draftColor.isNullOrBlank()) {
+        if (draftColor.isNotBlank()) {
             viewModel.updateDraftColor(draftColor)
             onConsumeDraftColor()
         }
     }
 
-    // 名称实时查重（§6 S09：编辑时排除自己；新建草稿不排除）
-    LaunchedEffect(nameInput, editingId, isCreating) {
-        val cat = panelCat
-        if (cat == null || nameInput.isBlank()) {
-            nameConflict = false
-        } else if (!isCreating && nameInput.trim() == cat.name) {
-            nameConflict = false
-        } else {
-            nameConflict = viewModel.isNameTaken(nameInput, editingId)
+    LaunchedEffect(draft?.name, baseline) {
+        val name = draft?.name?.trim().orEmpty()
+        if (name.isNotEmpty() && name != baseline?.name) {
+            nameConflict = viewModel.isNameTaken(name, baseline?.id)
         }
     }
 
-    // R17（第七轮）：面板弹出期间系统返回 = 关闭面板，回 S09（不退出界面）
-    androidx.activity.compose.BackHandler(enabled = panelCat != null) {
-        viewModel.openEditor(null)
-        viewModel.cancelCreating()
-        nameConflict = false
+    androidx.activity.compose.BackHandler(enabled = draft != null) {
+        viewModel.closeEditor()
     }
 
     // BoxWithConstraints（2026-11-19）：编辑面板限高 = 容器高 − 状态栏——98 图标网格全展开时
@@ -203,7 +177,7 @@ fun CategoryManageScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable {
-                                viewModel.openEditor(category.id)
+                                viewModel.openEditor(category)
                             },
                     ) {
                         Row(
@@ -271,8 +245,7 @@ fun CategoryManageScreen(
 
         // 底部编辑面板（§6 S09 布局 5）：编辑已有 与 新建草稿 共用同一形态
         // R16：新建时无垃圾桶，保存占一整行
-        if (panelCat != null) {
-            val cat = panelCat
+        if (draft != null) {
             Surface(
                 shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
                 color = MaterialTheme.colorScheme.surface,
@@ -292,8 +265,11 @@ fun CategoryManageScreen(
                     // 名称 + 关闭
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         OutlinedTextField(
-                            value = nameInput,
-                            onValueChange = { nameInput = com.visualzyzy.chuxingdazi.ui.common.NameLimit.clamp(it) },
+                            value = draft.name,
+                            onValueChange = { name ->
+                                viewModel.editDraft { it.copy(name = com.visualzyzy.chuxingdazi.ui.common.NameLimit.clamp(name)) }
+                            },
+                            readOnly = draft.saving,
                             singleLine = true,
                             // 2026-11-22 修复 #8：空框无提示看不出是名称框——补 placeholder
                             //（S05c/S06/S08 的 NewCategoryDialog 已有「例：咖啡馆」，本面板是唯一漏网）
@@ -307,12 +283,7 @@ fun CategoryManageScreen(
                             contentDescription = "关闭",
                             modifier = Modifier
                                 .size(24.dp)
-                                .clickable {
-                                    // R15：X = 取消面板（草稿丢弃，不创建）
-                                    viewModel.openEditor(null)
-                                    viewModel.cancelCreating()
-                                    nameConflict = false
-                                },
+                                .clickable(enabled = !draft.saving, onClick = viewModel::closeEditor),
                         )
                     }
                     if (nameConflict) {
@@ -335,8 +306,8 @@ fun CategoryManageScreen(
                     // 第十一轮（2026-11-11）：98 图标按前缀分组显示（组标题 + 6 列网格，
                     // 与图标选择对话框共用同一组件）；整块随面板自身的 verticalScroll 滚动
                     IconGridSections(
-                        selectedKey = iconKeyInput,
-                        onSelect = { iconKeyInput = it },
+                        selectedKey = draft.iconKey,
+                        onSelect = { icon -> viewModel.editDraft { it.copy(iconKey = icon) } },
                         scrollState = panelScrollState, // 第十六轮：组名胶囊锚点滚动
                     )
                     Spacer(modifier = Modifier.height(12.dp))
@@ -352,12 +323,12 @@ fun CategoryManageScreen(
                             modifier = Modifier
                                 .size(26.dp)
                                 .clip(CircleShape)
-                                .background(parseCategoryColorSafe(cat.color))
+                                .background(parseCategoryColorSafe(draft.color))
                                 .border(1.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape),
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = cat.color,
+                            text = draft.color,
                             fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -366,12 +337,8 @@ fun CategoryManageScreen(
                             text = "调整 ›",
                             fontSize = 13.sp,
                             color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.clickable {
-                                if (isCreating) {
-                                    onPickDraftColor(cat.color)
-                                } else {
-                                    onPickColor(cat.id)
-                                }
+                            modifier = Modifier.clickable(enabled = !draft.saving) {
+                                onPickDraftColor(baseline?.id, draft.color)
                             },
                         )
                     }
@@ -380,7 +347,7 @@ fun CategoryManageScreen(
                     // 模板字段增删（字段模板升级 §3.4，2026-11-21）：内置与自定义分类同等开放
                     //（seed 幂等规则「分类行存在永不碰 schema」保证删掉的内置字段不会被加回）。
                     // 原「v1 只读」展示块废除。
-                    val fields = remember(panelSchemaJson) { FieldSchemaCodec.decode(panelSchemaJson) }
+                    val fields = draft.fields
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             text = "模板字段（${fields.size} 个）",
@@ -394,7 +361,7 @@ fun CategoryManageScreen(
                             color = MaterialTheme.colorScheme.primary,
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier
-                                .clickable { showAddFieldDialog = true }
+                                .clickable(enabled = !draft.saving) { showAddFieldDialog = true }
                                 .padding(horizontal = 6.dp, vertical = 4.dp),
                         )
                     }
@@ -415,7 +382,7 @@ fun CategoryManageScreen(
                                 fontSize = 12.5.sp,
                                 color = MaterialTheme.colorScheme.error,
                                 modifier = Modifier
-                                    .clickable { pendingDeleteField = def }
+                                    .clickable(enabled = !draft.saving) { pendingDeleteField = def }
                                     .padding(horizontal = 8.dp, vertical = 6.dp),
                             )
                         }
@@ -423,14 +390,30 @@ fun CategoryManageScreen(
                     }
                     Spacer(modifier = Modifier.height(10.dp))
 
+                    val issue = draft.issue
+                    if (issue is CategoryEditorIssue.Message) {
+                        Text(text = issue.text, color = MaterialTheme.colorScheme.error)
+                    }
+                    if (conflict != null) {
+                        CategoryConflictNotice(
+                            latest = conflict.latest,
+                            loadLatest = viewModel::loadLatestCategory,
+                        )
+                    }
+                    LaunchedEffect(issue) {
+                        if (issue != null) panelScrollState.animateScrollTo(panelScrollState.maxValue)
+                    }
+
                     // 保存 + 删除（仅编辑已有自定义分类；新建草稿 = 保存占整行，R16）
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (!isCreating && !cat.isBuiltin) {
+                        if (baseline != null && !baseline.isBuiltin) {
                             Box(
                                 modifier = Modifier
                                     .size(46.dp)
                                     .background(Color(0x1AB3382E), RoundedCornerShape(14.dp))
-                                    .clickable { showDeleteConfirm = true },
+                                    .clickable(enabled = !draft.saving && conflict == null) {
+                                        showDeleteConfirm = true
+                                    },
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Icon(
@@ -441,57 +424,25 @@ fun CategoryManageScreen(
                             }
                             Spacer(modifier = Modifier.width(10.dp))
                         }
+                        val canSave = !draft.saving && conflict == null && !nameConflict && draft.name.isNotBlank()
                         Box(
                             modifier = Modifier
                                 .weight(1f)
                                 .height(46.dp)
                                 .background(
-                                    if (nameConflict || nameInput.isBlank()) {
-                                        MaterialTheme.colorScheme.surfaceVariant
-                                    } else {
+                                    if (canSave) {
                                         MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceVariant
                                     },
                                     RoundedCornerShape(14.dp),
                                 )
-                                .clickable(enabled = !nameConflict && nameInput.isNotBlank()) {
-                                    if (isCreating) {
-                                        // R15：只有点「保存」才真正创建（模板字段随创建落库，§3.4）
-                                        viewModel.saveDraft(
-                                            name = nameInput.trim(),
-                                            iconKey = iconKeyInput,
-                                            schemaJson = panelSchemaJson,
-                                            onNameConflict = {
-                                                nameConflict = true
-                                            },
-                                            onDone = {
-                                                viewModel.cancelCreating()
-                                                nameConflict = false
-                                            },
-                                        )
-                                    } else {
-                                        viewModel.saveAppearance(
-                                            id = cat.id,
-                                            name = nameInput,
-                                            iconKey = iconKeyInput,
-                                            color = cat.color,
-                                            onDone = {
-                                                // 模板字段与名称/图标/颜色同一次「保存」落库（§3.4）
-                                                viewModel.saveTemplateFields(cat.id, panelSchemaJson) {
-                                                    viewModel.openEditor(null)
-                                                }
-                                            },
-                                        )
-                                    }
-                                },
+                                .clickable(enabled = canSave, onClick = viewModel::saveEditor),
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
-                                text = "保存",
-                                color = if (nameConflict || nameInput.isBlank()) {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                } else {
-                                    Color.White
-                                },
+                                text = if (draft.saving) "处理中…" else "保存",
+                                color = if (canSave) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.SemiBold,
                             )
@@ -503,12 +454,13 @@ fun CategoryManageScreen(
         }
 
         // 添加模板字段对话框（字段模板升级 §3.4；与点位自定义字段共用同一组件）
-        if (showAddFieldDialog) {
+        if (showAddFieldDialog && draft != null) {
             com.visualzyzy.chuxingdazi.ui.common.AddCustomFieldDialog(
-                existingLabels = FieldSchemaCodec.decode(panelSchemaJson).map { it.label }.toSet(),
+                existingLabels = draft.fields.map { it.label }.toSet(),
                 onDismiss = { showAddFieldDialog = false },
                 onConfirm = { def ->
-                    panelSchemaJson = FieldSchemaCodec.encode(FieldSchemaCodec.decode(panelSchemaJson) + def)
+                    val templateField = def.copy(key = FieldSchemaCodec.newTemplateFieldKey())
+                    viewModel.editDraft { it.copy(fields = it.fields + templateField) }
                     showAddFieldDialog = false
                 },
             )
@@ -521,15 +473,13 @@ fun CategoryManageScreen(
                 title = { Text(text = "删除字段「${def.label}」？", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
                 text = {
                     Text(
-                        text = "点「保存」后生效：该分类所有点位里已填的这个字段值会一并删除。",
+                        text = "点「保存」后会清理该分类点位里已填的模板字段值。",
                         fontSize = 13.sp,
                     )
                 },
                 confirmButton = {
                     TextButton(onClick = {
-                        panelSchemaJson = FieldSchemaCodec.encode(
-                            FieldSchemaCodec.decode(panelSchemaJson).filter { it.key != def.key },
-                        )
+                        viewModel.editDraft { it.copy(fields = it.fields.filter { field -> field.key != def.key }) }
                         pendingDeleteField = null
                     }) { Text(text = "删除", color = MaterialTheme.colorScheme.error) }
                 },
@@ -538,11 +488,11 @@ fun CategoryManageScreen(
         }
 
         // 删除确认（§6 S09：点位置回其他 + 二次确认）
-        if (showDeleteConfirm && editing != null) {
-            val count = places.count { it.categoryId == editing.id }
+        if (showDeleteConfirm && baseline != null) {
+            val count = places.count { it.categoryId == baseline.id }
             AlertDialog(
                 onDismissRequest = { showDeleteConfirm = false },
-                title = { Text(text = "删除「${editing.name}」？") },
+                title = { Text(text = "删除「${baseline.name}」？") },
                 text = {
                     Text(
                         text = if (count > 0) {
@@ -560,9 +510,7 @@ fun CategoryManageScreen(
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier.clickable {
                             showDeleteConfirm = false
-                            val id = editing.id
-                            viewModel.openEditor(null)
-                            viewModel.deleteCustom(id) {}
+                            viewModel.deleteCustom()
                         }.padding(8.dp),
                     )
                 },
@@ -577,7 +525,27 @@ fun CategoryManageScreen(
     }
 }
 
-/** 草稿模式的 S18 入口（由 MainActivity 提供：带 initial 色 + 回传 savedStateHandle）。 */
+@Composable
+private fun CategoryConflictNotice(latest: CategoryEntity?, loadLatest: () -> Unit) {
+    Text(
+        text = if (latest == null) "分类已被删除，草稿仍保留。" else "分类已被其他操作修改，草稿仍保留。",
+        color = MaterialTheme.colorScheme.error,
+    )
+    if (latest != null) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            CategoryIconTinted(latest.iconKey, 20.dp, parseCategoryColorSafe(latest.color))
+            Spacer(modifier = Modifier.width(6.dp))
+            Text("最新分类 · ${latest.name} · ${latest.color}")
+        }
+        val fields = remember(latest.fieldSchema) { FieldSchemaCodec.decode(latest.fieldSchema) }
+        Text(
+            if (fields.isEmpty()) "最新模板无字段"
+            else fields.joinToString("、", prefix = "最新模板字段 · ") { "${it.label}（${fieldTypeLabel(it.type)}）" },
+            fontSize = 12.sp,
+        )
+        TextButton(onClick = loadLatest) { Text("舍弃草稿并载入最新分类") }
+    }
+}
 
 /** 列表行 / 面板色块图标（按分类色 tint，浅背景也可见）。 */
 @Composable

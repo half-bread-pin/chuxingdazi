@@ -355,16 +355,11 @@ class MainActivity : ComponentActivity() {
                     ) { entry ->
                         CategoryManageScreen(
                             onClose = { navController.popBackStack() },
-                            onPickColor = { categoryId ->
-                                navController.navigate("s18?categoryId=$categoryId")
-                            },
-                            // R15/R16（第七轮）：新建分类草稿的调色——S18 草稿模式，
-                            // 回传色值经 savedStateHandle，点 S09 的「保存」才落库
                             draftColorFlow = entry.savedStateHandle.getStateFlow("s18_draft_color", ""),
                             onConsumeDraftColor = { entry.savedStateHandle["s18_draft_color"] = "" },
-                            onPickDraftColor = { initialHex ->
+                            onPickDraftColor = { categoryId, initialHex ->
                                 navController.navigate(
-                                    "s18?categoryId=__draft__&draft=1&initial=${android.net.Uri.encode(initialHex)}",
+                                    "s18?categoryId=${categoryId ?: "__draft__"}&draft=1&initial=${android.net.Uri.encode(initialHex)}",
                                 )
                             },
                         )

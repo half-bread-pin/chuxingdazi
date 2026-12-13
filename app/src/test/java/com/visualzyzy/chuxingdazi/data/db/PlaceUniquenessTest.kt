@@ -32,7 +32,7 @@ class PlaceUniquenessTest {
     @Before
     fun setUp() {
         db = TestDb.create()
-        placeRepository = PlaceRepositoryImpl(db.placeDao(), db.placeListDao(), db.tripPlaceDao(), db.scheduleDao(), db.trafficLegDao())
+        placeRepository = PlaceRepositoryImpl(db, db.placeDao(), db.placeListDao(), db.tripPlaceDao(), db.scheduleDao(), db.trafficLegDao())
     }
 
     @After
@@ -80,5 +80,21 @@ class PlaceUniquenessTest {
         placeRepository.add(withUid)
         assertNotNull(placeRepository.findByPoiUid("poi-123"))
         assertNull(placeRepository.findByPoiUid("poi-999"))
+    }
+
+    @Test
+    fun `改名撞同坐标同名点位转译重复异常且原值不变`() = runTest {
+        placeRepository.add(TestDb.place("p1", "楼外楼", lat = 30.256100, lng = 120.142800))
+        placeRepository.add(TestDb.place("p2", "灵隐寺", lat = 30.256100, lng = 120.142800))
+        val before = placeRepository.getById("p2")!!
+
+        val result = runCatching {
+            placeRepository.updateVersioned("p2", before.updatedAt) { it.copy(name = "楼外楼") }
+        }
+
+        assertTrue("UNIQUE(name, lat, lng) 冲突应转译", result.exceptionOrNull() is DuplicatePlaceException)
+        val after = placeRepository.getById("p2")!!
+        assertEquals("灵隐寺", after.name)
+        assertEquals(before.updatedAt, after.updatedAt)
     }
 }

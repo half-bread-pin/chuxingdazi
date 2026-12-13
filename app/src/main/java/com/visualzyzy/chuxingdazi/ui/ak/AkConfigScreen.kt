@@ -301,6 +301,8 @@ private fun restartApp(context: Context) {
 private fun signatureSha1(context: Context): String = runCatching {
     @Suppress("DEPRECATION")
     val info = context.packageManager.getPackageInfo(context.packageName, PackageManager.GET_SIGNATURES)
-    val digest = MessageDigest.getInstance("SHA1").digest(info.signatures.first().toByteArray())
+    // PackageInfo.signatures 在 API 37 stubs 标为 @Nullable；orEmpty() 后空数组由 .first()
+    // 抛 NoSuchElementException，被 runCatching 捕获 → 返回「读取失败」，与旧版 NPE 路径一致。
+    val digest = MessageDigest.getInstance("SHA1").digest(info.signatures.orEmpty().first().toByteArray())
     digest.joinToString(":") { "%02X".format(it) }
 }.getOrDefault("读取失败")

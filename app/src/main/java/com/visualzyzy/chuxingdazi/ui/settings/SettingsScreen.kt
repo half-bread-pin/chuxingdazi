@@ -58,7 +58,7 @@ import com.visualzyzy.chuxingdazi.data.prefs.Prefs
 import com.visualzyzy.chuxingdazi.ui.theme.Primary
 import kotlinx.coroutines.launch
 
-/** S13 设置（§6 S13）：4 组卡片；AK 入口从这里进 S02。 */
+/** S13 设置：4 组卡片；AK 入口从这里进 S02。 */
 @Composable
 fun SettingsScreen(
     onClose: () -> Unit,
@@ -75,7 +75,10 @@ fun SettingsScreen(
     val akConfigured by viewModel.akConfigured.collectAsStateWithLifecycle()
     val locPerm by viewModel.locPerm.collectAsStateWithLifecycle()
     val noticeEnabled by viewModel.noticeEnabled.collectAsStateWithLifecycle()
+    val noticeBusy by viewModel.noticeBusy.collectAsStateWithLifecycle()
     val naviVoiceSystem by viewModel.naviVoiceSystem.collectAsStateWithLifecycle()
+    val aiControlEnabled by viewModel.aiControlEnabled.collectAsStateWithLifecycle()
+    val aiControlBusy by viewModel.aiControlBusy.collectAsStateWithLifecycle()
     val busy by viewModel.busy.collectAsStateWithLifecycle()
     val exportDone by viewModel.exportDone.collectAsStateWithLifecycle()
     val importDone by viewModel.importDone.collectAsStateWithLifecycle()
@@ -92,7 +95,7 @@ fun SettingsScreen(
     var showClearConfirm by remember { mutableStateOf(false) }
     var clearInput by remember { mutableStateOf("") }
 
-    // 权限状态从系统设置页返回时必须重读（§6 S13）
+    // 权限状态从系统设置页返回时必须重读（S13）
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -494,6 +497,29 @@ fun SettingsScreen(
                 ) { onOpenMarkers() }
             }
 
+            // AI 控制开关：允许其他 AI 应用经 AppFunctions 调用本应用功能（默认关闭）
+            SettingsCard("AI 控制") {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(text = "启用 AI 控制", fontSize = 13.5.sp)
+                        Text(
+                            text = "允许 AI 应用通过 AppFunctions 调用应用功能（含把明文备份导出到 Download）",
+                            fontSize = 10.5.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = aiControlEnabled,
+                        onCheckedChange = { viewModel.setAiControl(context, it) },
+                        enabled = !aiControlBusy,
+                        colors = SwitchDefaults.colors(checkedTrackColor = Primary),
+                    )
+                }
+            }
+
             // 软件显示配色：明亮模式 / 暗色模式 / 跟随系统，全局立即生效
             val themeLabel = when (themeMode) {
                 Prefs.THEME_LIGHT -> "明亮模式"
@@ -520,6 +546,7 @@ fun SettingsScreen(
                     Switch(
                         checked = noticeEnabled,
                         onCheckedChange = { viewModel.setNotice(context, it) },
+                        enabled = !noticeBusy,
                         colors = SwitchDefaults.colors(checkedTrackColor = Primary),
                     )
                 }

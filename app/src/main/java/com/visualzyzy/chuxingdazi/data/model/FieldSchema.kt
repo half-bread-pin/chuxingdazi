@@ -51,14 +51,27 @@ object FieldValuesCodec {
     fun decode(raw: String): Map<String, JsonElement> =
         runCatching { json.decodeFromString<Map<String, JsonElement>>(raw) }.getOrDefault(emptyMap())
 
+    fun toTextInput(value: JsonElement): String =
+        (value as? JsonPrimitive)?.content ?: value.toString()
+
     /**
      * 把文本输入按字段类型转为 JSON（§5.4 值编码）。
      * 未填 / 解析失败的字段不写入（模板字段一律不校验，§14.1 #17）。
      */
-    fun fromTextInputs(schema: List<FieldDef>, inputs: Map<String, String>): String {
+    fun fromTextInputs(
+        schema: List<FieldDef>,
+        inputs: Map<String, String>,
+        previousValues: Map<String, JsonElement> = emptyMap(),
+    ): String {
         val values = LinkedHashMap<String, JsonElement>()
         schema.forEach { def ->
-            val text = inputs[def.key]?.trim().orEmpty()
+            val input = inputs[def.key]
+            val previous = previousValues[def.key]
+            if (previous != null && input == toTextInput(previous)) {
+                values[def.key] = previous
+                return@forEach
+            }
+            val text = input?.trim().orEmpty()
             if (text.isBlank()) return@forEach
             val element: JsonElement? = when (def.type) {
                 FieldType.TEXT, FieldType.LONG_TEXT, FieldType.TEL, FieldType.URL, FieldType.TIME_RANGE ->
@@ -107,13 +120,34 @@ object FieldSchemaCodec {
         runCatching { json.decodeFromString<List<FieldDef>>(raw) }.getOrDefault(emptyList())
             .distinctBy { it.key } // key 重复按一条算，渲染端去重并记日志（§6 S08 边界）
 
-    /**
-     * 点位自定义字段的 key（字段模板升级 §3.1，2026-11-21）：`p_` + 8 位随机 hex（如 p_a3f81c22）。
-     * 展示名存 label；内部 key 随机唯一、生成后不变，改名只动 label、已填的值不丢，且永不与
-     * 分类模板的人类可读 key（startAt/openHours）撞名。
-     */
+    /** 点位自定义字段使用 p_ 前缀，改显示名时保留原键。 */
     fun newCustomFieldKey(): String {
         val hex = "0123456789abcdef"
         return "p_" + buildString { repeat(8) { append(hex.random()) } }
     }
+
+    fun isPlaceCustomFieldKey(key: String): Boolean = key.startsWith("p_")
+
+    fun newTemplateFieldKey(): String =
+        "c_" + java.util.UUID.randomUUID().toString().replace("-", "").take(30)
+
+    /** 分类模板自动键随种子保持稳定，以便预览和确认绑定同一模板。 */
+    fun stableTemplateFieldKey(seed: String): String {
+        val bytes = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(seed.toByteArray(Charsets.UTF_8))
+        val hex = "0123456789abcdef"
+        return "c_" + buildString(8) {
+            for (index in 0 until 4) {
+                val value = bytes[index].toInt() and 0xFF
+                append(hex[value ushr 4])
+                append(hex[value and 0x0F])
+            }
+        }
+    }
+}
+
+/** 历史点位的模板与自定义字段共用键时，以点位自定义字段的定义解释该值。 */
+fun Iterable<FieldDef>.excludingCustomFieldKeys(customFields: List<FieldDef>): List<FieldDef> {
+    val customKeys = customFields.mapTo(HashSet()) { it.key }
+    return filterNot { it.key in customKeys }
 }

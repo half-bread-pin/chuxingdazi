@@ -104,10 +104,12 @@ fun TripMapScreen(
     val unscheduledCount by viewModel.unscheduledCount.collectAsStateWithLifecycle()
 
     val mapController = remember { RouteMapController() }
+    var mapRetryToken by remember { mutableStateOf(0) }
+    val mapState = com.visualzyzy.chuxingdazi.ui.map.rememberTencentMapState(context, mapRetryToken)
+    var mapAttached by remember(mapState) { mutableStateOf(false) }
     var selectedDay by remember { mutableStateOf<Int?>(null) }
     var selectedNode by remember { mutableStateOf<TripMapNode?>(null) }
-    // 2026-11-23 #7：删 navBarBottomPx——地图画布已避让系统导航条，按天筛选的 fitTo
-    // 底部只需为天芯片面板+提示行留位（120dp），不再补偿导航条高度。
+    // 地图画布已避让系统导航条，按天筛选的 fitTo 底部只需为天芯片面板与提示行留位（120dp）。
     val density = LocalDensity.current
 
     // 2026-11-23 #6 三次改定：days = 各节点所属天集合的并集去重排序（合并节点横跨两天）
@@ -130,7 +132,8 @@ fun TripMapScreen(
     //   不刺出不回环）+ 仅首末端点半透明带编号（中间点不画）；重合去重：
     //   ① nodeId 已画过跳过 ② 节点属选中天跳过（全量标记已在位）③ 同点位兜底；
     //   不重合的端点就是普通半透明编号点，无任何特殊处理。
-    LaunchedEffect(nodes, selectedDay) {
+    LaunchedEffect(mapAttached, nodes, selectedDay) {
+        if (!mapAttached) return@LaunchedEffect
         mapController.clear()
         if (nodes.isEmpty()) return@LaunchedEffect
         // selDay = 普通局部 val（selectedDay 是委托属性，智能转换不可依赖）
@@ -244,42 +247,66 @@ fun TripMapScreen(
     }
 
     Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-        val mapView = com.visualzyzy.chuxingdazi.ui.map.rememberTencentMapView(context)
-        if (mapView == null) {
-            Text(text = "地图引擎不可用", modifier = Modifier.align(Alignment.Center))
-        } else {
-            // 2026-11-18 修复 S26 底图空白（模拟器首测实锤）：腾讯 MapView 代码创建模式下
-            // 必须转发 onStart/onResume 才启动渲染管线——此前只在上层 Activity 空闲时挂靠，
-            // MapView 收不到 ON_RESUME，底图/标记全不渲染（S03 MapHost 有同款 observer 故正常）。
-            val lifecycle = LocalLifecycleOwner.current.lifecycle
-            AndroidView(
-                // 2026-11-23 #7：画布避让系统状态栏与手势/按键栏（用户规矩：整个应用都
-                // 不用这两块区域显示；navigationBarsPadding 自动满足——三键设备让出整个
-                // 按键栏，全面屏手势只让出底部小条）
-                modifier = Modifier
-                    .fillMaxSize()
-                    .statusBarsPadding()
-                    .navigationBarsPadding(),
-                factory = {
-                // 腾讯版：SDK 缩放控件在 RouteMapController.attach 内关（uiSettings）
-                mapController.attach(mapView)
-                mapView
-            })
-            DisposableEffect(lifecycle) {
-                val observer = LifecycleEventObserver { _, event ->
-                    when (event) {
-                        Lifecycle.Event.ON_START -> runCatching { mapView.onStart() }
-                        Lifecycle.Event.ON_RESUME -> runCatching { mapView.onResume() }
-                        Lifecycle.Event.ON_PAUSE -> runCatching { mapView.onPause() }
-                        Lifecycle.Event.ON_STOP -> runCatching { mapView.onStop() }
-                        else -> Unit
-                    }
+        when (val state = mapState) {
+            is com.visualzyzy.chuxingdazi.ui.map.TencentMapState.Loading -> {
+                Box(modifier = Modifier.fillMaxSize())
+            }
+
+            is com.visualzyzy.chuxingdazi.ui.map.TencentMapState.Failed -> {
+                Column(
+                    modifier = Modifier.align(Alignment.Center),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Text(text = "地图引擎不可用")
+                    Text(
+                        text = "重试",
+                        color = Primary,
+                        modifier = Modifier
+                            .clickable { mapRetryToken++ }
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                    )
                 }
-                lifecycle.addObserver(observer)
-                onDispose {
-                    lifecycle.removeObserver(observer)
-                    mapController.detach()
-                    runCatching { mapView.onDestroy() }
+            }
+
+            is com.visualzyzy.chuxingdazi.ui.map.TencentMapState.Ready -> {
+                val mapView = state.mapView
+                // 代码创建的腾讯 MapView 必须转发 onStart/onResume 才启动渲染管线，
+                // 否则 MapView 收不到 ON_RESUME，底图/标记全不渲染。
+                val lifecycle = LocalLifecycleOwner.current.lifecycle
+                AndroidView(
+                    // 画布避让系统状态栏与手势/按键栏：navigationBarsPadding 自动满足——
+                    // 三键设备让出整个按键栏，全面屏手势只让出底部小条
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .statusBarsPadding()
+                        .navigationBarsPadding(),
+                    factory = {
+                        // 腾讯版：SDK 缩放控件在 RouteMapController.attach 内关（uiSettings）
+                        mapController.attach(mapView)
+                        com.visualzyzy.chuxingdazi.ui.map.registerTencentMapDetachHook(
+                            mapView,
+                            mapController::detach,
+                        )
+                        mapView
+                    },
+                )
+                DisposableEffect(lifecycle, mapView) {
+                    val observer = LifecycleEventObserver { _, event ->
+                        when (event) {
+                            Lifecycle.Event.ON_START -> runCatching { mapView.onStart() }
+                            Lifecycle.Event.ON_RESUME -> runCatching { mapView.onResume() }
+                            Lifecycle.Event.ON_PAUSE -> runCatching { mapView.onPause() }
+                            Lifecycle.Event.ON_STOP -> runCatching { mapView.onStop() }
+                            else -> Unit
+                        }
+                    }
+                    lifecycle.addObserver(observer)
+                    mapAttached = true
+                    onDispose {
+                        mapAttached = false
+                        lifecycle.removeObserver(observer)
+                        com.visualzyzy.chuxingdazi.ui.map.destroyTencentMapView(mapView)
+                    }
                 }
             }
         }

@@ -7,6 +7,9 @@ import android.os.Environment
 import android.provider.MediaStore
 import androidx.room.withTransaction
 import com.visualzyzy.chuxingdazi.data.db.ChuxingdaziDatabase
+import com.visualzyzy.chuxingdazi.data.appfunctions.common.AppFunctionPrivateStateCleaner
+import com.visualzyzy.chuxingdazi.data.appfunctions.common.AppFunctionWriteGate
+import com.visualzyzy.chuxingdazi.data.appfunctions.common.ConfirmationStore
 import com.visualzyzy.chuxingdazi.data.db.dao.TripCountRow
 import com.visualzyzy.chuxingdazi.data.db.entity.CategoryEntity
 import com.visualzyzy.chuxingdazi.data.db.entity.ListEntity
@@ -19,6 +22,7 @@ import com.visualzyzy.chuxingdazi.data.db.entity.TripPlaceEntity
 import com.visualzyzy.chuxingdazi.data.model.IconCatalog
 import com.visualzyzy.chuxingdazi.data.repo.BuiltinCategories
 import com.visualzyzy.chuxingdazi.data.repo.PACKING_NAME_MAX_WIDTH
+import com.visualzyzy.chuxingdazi.data.repo.Versioning
 import com.visualzyzy.chuxingdazi.ui.common.NameLimit
 import java.io.File
 import java.text.SimpleDateFormat
@@ -39,7 +43,7 @@ import kotlinx.serialization.json.jsonObject
 /**
  * 备份 JSON（§5.5）。字段名与设计文档逐字对齐。
  * version 为小数版本制，当前 1.0（物资清单随备份扩展）；version 只记录、不参与导入分支。
- * 解析容错：旧版 0.5 备份缺 packingItems 字段 → 空列表，导入行为与原先一致。
+ * 解析容错：旧版 0.5 备份缺 packingItems 字段 → 空列表，导入行为保持一致。
  */
 @Serializable
 data class BackupFile(
@@ -82,7 +86,7 @@ data class PlaceDto(
     val color: String? = null,
     val note: String? = null,
     val fieldValues: JsonElement = Json.parseToJsonElement("{}"),
-    // 字段模板升级（2026-11-21）：点位自定义字段定义，可选数组——旧备份缺省 null=无自定义字段，
+    // 点位自定义字段定义，可选数组——旧备份缺省 null=无自定义字段，
     // version 保持 0.5 不做版本分支（§6.4 转换脚本统一清洗旧备份）
     val customSchema: JsonElement? = null,
     val source: String = "SEARCH",
@@ -90,7 +94,7 @@ data class PlaceDto(
     val province: String? = null, // v4 新增；旧备份缺省 null → 导入后由 RegionHealer 自愈补齐
     val city: String? = null,
     val visited: Int = 0,
-    val visitedAt: Long? = null, // v5 新增（第十六轮）：到访时间
+    val visitedAt: Long? = null, // v5 新增：到访时间
 )
 
 @Serializable
@@ -135,7 +139,7 @@ data class ImportReport(
 )
 
 /**
- * 导入冲突预览（第十六轮 2026-11-14，优化建议：导入只问「同名或同 ID」、做完才发现少点）。
+ * 导入冲突预览：
  * 确认前列出备份内容、将新增、同 ID 冲突（覆盖模式=更新 / 保留两者模式=改存副本）、
  * 本地独有条数——导入只增改不删，本地独有数据不受影响（预览里写明，避免误解为会被删）。
  */
@@ -164,12 +168,14 @@ data class ExportResult(
     val count: Int,
     /** 可分享 Uri：API29+ = MediaStore Uri；API<29 = FileProvider Uri；null = 仅保存。 */
     val shareUri: Uri? = null,
+    /** 本次导出实际使用的时刻（备份正文 exportedAt 与文件名共用同一值）。 */
+    val exportedAt: Long = 0L,
 )
 
 /**
  * 备份/恢复（§5.5 + S13）：
- * - 导出 = 全表 → JSON → Download/我的出行搭子备份-YYYYMMDD-hhmmss.json（第三十三轮：加时分秒，
- *   用户可能一天内多次导出；历史列表/导入匹配按「我的出行搭子备份-」前缀，新旧文件名共存兼容）；
+ * - 导出 = 全表 → JSON → Download/我的出行搭子备份-YYYYMMDD-hhmmss.json（带时分秒，
+ *   一天内可能多次导出；列表/导入匹配按「我的出行搭子备份-」前缀，新旧文件名共存兼容）；
  * - 导入 = 冲突策略（覆盖 / 保留两者改id）全局选一次；内置分类只合并更新；
  *   换 id 必须先建映射表再统一改写引用；孤儿 schedule 跳过并计数；tripPlaces 反推补齐。
  */
@@ -177,9 +183,12 @@ data class ExportResult(
 class BackupManager @Inject constructor(
     private val db: ChuxingdaziDatabase,
     private val regionHealer: com.visualzyzy.chuxingdazi.data.repo.RegionHealer,
+    private val confirmationStore: ConfirmationStore,
+    private val privateStateCleaner: AppFunctionPrivateStateCleaner,
 ) {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
+    private val appFunctionLedgerDao get() = db.appFunctionRequestLedgerDao()
     private val categoryDao get() = db.categoryDao()
     private val listDao get() = db.listDao()
     private val packingDao get() = db.packingDao()
@@ -193,12 +202,36 @@ class BackupManager @Inject constructor(
     // ---------- 导出 ----------
 
     suspend fun export(): ExportResult {
+        // 只有读取数据库快照（含导出的时间戳取值）需要与 clearAll 共用写闸门；
+        // 编码与写文件移到锁外，避免大数据量导出长时间阻塞其它写入。
+        val (dto, exportedAt) = AppFunctionWriteGate.withWriteAccess {
+            val timestamp = System.currentTimeMillis()
+            buildBackupDto(timestamp) to timestamp
+        }
+        val body = json.encodeToString(dto)
+        // 文件名精确到秒：一天内可能多次导出，同名靠 MediaStore 加 " (1)" 后缀不直观；
+        // 秒级时间戳天然唯一、按名可排序；与正文 exportedAt 共用同一时刻
+        val name = "我的出行搭子备份-${
+            SimpleDateFormat("yyyyMMdd-HHmmss", Locale.CHINA).format(Date(exportedAt))
+        }.json"
+        val (path, shareUri) = writeToDownloads(name, body)
+        return ExportResult(path, dto.places.size, shareUri, exportedAt)
+    }
+
+    /**
+     * 备份正文构建（与 [export] 共用）。只挑 BackupFile DTO 中的业务字段：
+     * AppFunctions 请求账本、确认 token、路线快照等内部状态不在 DTO 中，天然不进备份。
+     */
+    internal suspend fun buildBackupJson(exportedAt: Long): String =
+        json.encodeToString(buildBackupDto(exportedAt))
+
+    private suspend fun buildBackupDto(exportedAt: Long): BackupFile = db.withTransaction {
         val categories = categoryDao.getAll()
         val lists = listDao.getAll()
         val places = placeDao.getAll()
         val trips = tripDao.getAll()
-        val dto = BackupFile(
-            exportedAt = System.currentTimeMillis(),
+        BackupFile(
+            exportedAt = exportedAt,
             categories = categories.map {
                 CategoryDto(it.id, it.name, it.iconKey, it.color, it.sortIndex, if (it.isBuiltin) 1 else 0,
                     Json.parseToJsonElement(it.fieldSchema.ifBlank { "[]" }))
@@ -208,7 +241,7 @@ class BackupManager @Inject constructor(
                 PlaceDto(
                     it.id, it.name, it.address, it.lat, it.lng, it.categoryId, it.iconKey, it.color, it.note,
                     Json.parseToJsonElement(it.fieldValues.ifBlank { "{}" }),
-                    Json.parseToJsonElement(it.customSchema.ifBlank { "[]" }), // 字段模板升级：自定义字段定义随备份带走
+                    Json.parseToJsonElement(it.customSchema.ifBlank { "[]" }), // 自定义字段定义随备份带走
                     it.source, it.poiUid,
                     it.province, it.city, if (it.visited) 1 else 0, it.visitedAt,
                 )
@@ -221,20 +254,14 @@ class BackupManager @Inject constructor(
                 PackingItemDto(it.id, it.tripId, it.name, it.sortOrder)
             },
         )
-        val body = json.encodeToString(dto)
-        // 第三十三轮（2026-11-15，用户需求）：文件名精确到秒——用户可能在一天内、一分钟内
-        // 多次导出，同名靠 MediaStore 加 " (1)" 后缀不直观，秒级时间戳天然唯一、按名可排序
-        val name = "我的出行搭子备份-${SimpleDateFormat("yyyyMMdd-HHmmss", Locale.CHINA).format(Date())}.json"
-        val (path, shareUri) = writeToDownloads(name, body)
-        return ExportResult(path, places.size, shareUri)
     }
 
     private suspend fun exportPlaceLists(): List<PlaceListDto> =
         placeListDao.allForBackup().map { PlaceListDto(it.placeId, it.listId, it.addedAt) }
 
     private suspend fun exportTripPlaces(): List<TripPlaceDto> =
-        // 第十四轮（2026-11-12）修复：改为全表导出并携带真实 added_at——
-        // 原实现硬编码 0L，而待安排池排序正是 ORDER BY tp.added_at（§5.3），恢复后顺序失真。
+        // 全表导出并携带真实 added_at：待安排池排序正是 ORDER BY tp.added_at（§5.3），
+        // 必须保留原顺序，恢复后顺序才不失真。
         tripPlaceDao.allForBackup().map { TripPlaceDto(it.tripId, it.placeId, it.addedAt) }
 
     private suspend fun exportSchedules(): List<ScheduleDto> =
@@ -320,7 +347,7 @@ class BackupManager @Inject constructor(
     // ---------- 导入 ----------
 
     /**
-     * 导入前冲突预览（第十六轮）：只读不写，供 S13 确认对话框展示。
+     * 导入前冲突预览：只读不写，供 S13 确认对话框展示。
      * 分类不进预览（内置合并 / 自定义重名加后缀，不会丢）。
      */
     suspend fun previewImport(jsonText: String): ImportPreview {
@@ -355,10 +382,9 @@ class BackupManager @Inject constructor(
      * @param keepBoth true=同 id 冲突改新 id 保留两者（引用重映射）；false=同 id 覆盖。
      */
     /**
-     * 第十一轮（2026-11-11）图标库全量替换后的导入守卫：
-     * 旧备份里指向已删除图标的 key 不直接落库——内置分类回退到该分类的新默认图标，
-     * 自定义分类统一回退定位针（第十二轮收紧：原「保留原值」会让分类选择区出现
-     * 无图标的塌陷方块，与内置分类形态不一致，见用户反馈 111.jpg）。
+     * 导入守卫：旧备份里指向已删除图标的 key 不直接落库——内置分类回退到该分类的
+     * 新默认图标，自定义分类统一回退定位针（避免分类选择区出现无图标的塌陷方块，
+     * 与内置分类形态一致）。
      */
     private fun sanitizeCategoryIconKey(dto: CategoryDto): String =
         when {
@@ -400,7 +426,7 @@ class BackupManager @Inject constructor(
                             sameId.copy(
                                 name = name, iconKey = sanitizeCategoryIconKey(dto), color = dto.color,
                                 sortIndex = dto.sortIndex, fieldSchema = dto.fieldSchema.toString(),
-                                updatedAt = System.currentTimeMillis(),
+                                updatedAt = Versioning.next(System.currentTimeMillis(), sameId.updatedAt),
                             ),
                         )
                         catNames.remove(sameId.name)
@@ -430,7 +456,7 @@ class BackupManager @Inject constructor(
                         sameId.copy(
                             name = name, iconKey = sanitizeCategoryIconKey(dto), color = dto.color, sortIndex = dto.sortIndex,
                             fieldSchema = dto.fieldSchema.toString(),
-                            updatedAt = System.currentTimeMillis(),
+                            updatedAt = Versioning.next(System.currentTimeMillis(), sameId.updatedAt),
                         ),
                     )
                     catNames.remove(sameId.name)
@@ -474,7 +500,12 @@ class BackupManager @Inject constructor(
                 when {
                     sameId != null && !keepBoth -> {
                         val name = uniqueName(dto.name, existingLists - sameId.name)
-                        listDao.update(sameId.copy(name = name, color = dto.color, sortIndex = dto.sortIndex, updatedAt = System.currentTimeMillis()))
+                        listDao.update(
+                            sameId.copy(
+                                name = name, color = dto.color, sortIndex = dto.sortIndex,
+                                updatedAt = Versioning.next(System.currentTimeMillis(), sameId.updatedAt),
+                            ),
+                        )
                         existingLists.remove(sameId.name)
                         existingLists.add(name)
                         listIdMap[dto.id] = dto.id
@@ -505,19 +536,25 @@ class BackupManager @Inject constructor(
             val existingPlaceNames = placeDao.getAll().map { it.name }.toMutableSet()
             for (dto in parsed.places) {
                 val mappedCat = catIdMap[dto.categoryId] ?: dto.categoryId
+                val now = System.currentTimeMillis()
                 val entity = PlaceEntity(
                     id = dto.id, name = dto.name, address = dto.address, lat = dto.lat, lng = dto.lng,
                     categoryId = mappedCat, iconKey = sanitizePlaceIconKey(dto), color = dto.color, note = dto.note,
                     fieldValues = dto.fieldValues.toString(), source = dto.source, poiUid = dto.poiUid,
-                    customSchema = dto.customSchema?.toString() ?: "[]", // 字段模板升级：缺省空数组
+                    customSchema = dto.customSchema?.toString() ?: "[]", // 缺省空数组
                     province = dto.province, city = dto.city,
                     visited = dto.visited == 1,
                     visitedAt = dto.visitedAt,
-                    createdAt = System.currentTimeMillis(), updatedAt = System.currentTimeMillis(),
+                    createdAt = now, updatedAt = now,
                 )
                 val sameId = placeDao.getById(dto.id)
                 when {
-                    sameId != null && !keepBoth -> placeDao.update(entity.copy(createdAt = sameId.createdAt))
+                    sameId != null && !keepBoth -> placeDao.update(
+                        entity.copy(
+                            createdAt = sameId.createdAt,
+                            updatedAt = Versioning.next(now, sameId.updatedAt),
+                        ),
+                    )
                     sameId != null && keepBoth -> {
                         val newId = UUID.randomUUID().toString()
                         val name = if (dto.name in existingPlaceNames) dto.name + "(2)" else dto.name
@@ -540,14 +577,20 @@ class BackupManager @Inject constructor(
             val tripIdMap = mutableMapOf<String, String>()
             for (dto in parsed.trips) {
                 val sameId = tripDao.getById(dto.id)
+                val now = System.currentTimeMillis()
                 val entity = TripEntity(
                     id = dto.id, name = dto.name, startDate = dto.startDate, endDate = dto.endDate,
-                    createdAt = System.currentTimeMillis(), updatedAt = System.currentTimeMillis(),
+                    createdAt = now, updatedAt = now,
                 )
                 when {
                     sameId != null && !keepBoth ->
-                        // 第十四轮：覆盖保留原 createdAt（与点位/清单/分类的覆盖语义一致）
-                        tripDao.update(entity.copy(createdAt = sameId.createdAt))
+                        // 覆盖保留原 createdAt（与点位/清单/分类的覆盖语义一致）
+                        tripDao.update(
+                            entity.copy(
+                                createdAt = sameId.createdAt,
+                                updatedAt = Versioning.next(now, sameId.updatedAt),
+                            ),
+                        )
                     sameId != null && keepBoth -> {
                         val newId = UUID.randomUUID().toString()
                         tripDao.insert(entity.copy(id = newId, name = dto.name + "(2)"))
@@ -562,10 +605,9 @@ class BackupManager @Inject constructor(
             }
 
             // 4b) tripPlace（行程成员全量导入，§5.5）。
-            // 第十四轮（2026-11-12）修复严重遗漏：此前 parsed.tripPlaces 从未被导入，
-            // 行程成员全靠第 6 步按 schedule 反推——「加入行程但还没安排时间」的
-            // 待安排池点位在恢复后直接从行程里消失。§5.5：反推只是旧备份（v1–v2）
-            // 缺 tripPlaces 时的兜底，不是唯一路径。
+            // 必须全量导入，不能只靠第 6 步按 schedule 反推——否则「加入行程但还没
+            // 安排时间」的待安排池点位在恢复后会从行程里消失。§5.5：反推只是旧备份
+            // （v1–v2）缺 tripPlaces 时的兜底，不是唯一路径。
             val validTripIds = tripDao.getAll().map { it.id }.toSet()
             for (dto in parsed.tripPlaces) {
                 val tid = tripIdMap[dto.tripId] ?: dto.tripId
@@ -589,7 +631,12 @@ class BackupManager @Inject constructor(
                         packingDao.insert(PackingItemEntity(dto.id, tid, name, false, dto.sortOrder, now, now))
                     !keepBoth ->
                         // 覆盖：只更新名称/顺序/所属行程，本地 isDone 原样保留
-                        packingDao.update(sameId.copy(tripId = tid, name = name, sortOrder = dto.sortOrder, updatedAt = now))
+                        packingDao.update(
+                            sameId.copy(
+                                tripId = tid, name = name, sortOrder = dto.sortOrder,
+                                updatedAt = Versioning.next(now, sameId.updatedAt),
+                            ),
+                        )
                     else ->
                         // 保留两者：同 id 冲突 → 改新 id 新建，本地那条不动
                         packingDao.insert(PackingItemEntity(UUID.randomUUID().toString(), tid, name, false, dto.sortOrder, now, now))
@@ -607,9 +654,9 @@ class BackupManager @Inject constructor(
 
             // 6) schedule（孤儿跳过计数）。行程成员已由 4b 全量导入；此处 insertIgnore 仅作
             //    旧备份（v1–v2 缺 tripPlaces）的 §5.5 反推兜底，复合主键天然挡重。
-            // 第十四轮（2026-11-12）：schedule 同 id 冲突按全局冲突策略处理（§5.5「按 id 去重，
-            // 冲突时覆盖或保留两者」）——此前直接 insert(ABORT)：同设备重导入备份时 schedule id
-            // 与本地现存行冲突 → SQLiteConstraintException → 整个导入事务回滚（备份恢复失败）。
+            // schedule 同 id 冲突按全局冲突策略处理（§5.5「按 id 去重，冲突时覆盖或保留两者」）；
+            // 不能直接 insert(ABORT)：同设备重导入备份时 schedule id 与本地现存行冲突会触发
+            // SQLiteConstraintException 并回滚整个导入事务（导致备份恢复失败）。
             // 多段点位 = 多行 schedule，这里逐行独立处理互不折叠；保留两者 = 改新 id 新建一段
             // （tid/pid 已经过映射表重映射，同一点位的多段全部跟随到新 id，不丢段）。
             for (dto in parsed.schedules) {
@@ -620,7 +667,7 @@ class BackupManager @Inject constructor(
                     continue
                 }
                 if (dto.startMin !in 0..1439 || dto.endMin < dto.startMin || dto.endMin > dto.startMin + 43200) {
-                    // 决策 #66：0 分钟段（endMin == startMin）合法，导入不再跳过
+                    // 0 分钟段（endMin == startMin）合法，导入不跳过
                     skippedSchedules++
                     continue
                 }
@@ -634,7 +681,8 @@ class BackupManager @Inject constructor(
                             ScheduleEntity(
                                 id = dto.id, tripId = tid, placeId = pid, planDate = dto.planDate,
                                 startMin = dto.startMin, endMin = dto.endMin, sortHint = dto.sortHint,
-                                createdAt = sameId.createdAt, updatedAt = now,
+                                createdAt = sameId.createdAt,
+                                updatedAt = Versioning.next(now, sameId.updatedAt),
                             ),
                         )
                     else ->
@@ -651,12 +699,12 @@ class BackupManager @Inject constructor(
                 importedSchedules++
             }
 
-            // 第十六轮：traffic_leg_cache 无外键（P7），点位删除/覆盖换 id 后会留失效腿——
+            // traffic_leg_cache 无外键（P7），点位删除/覆盖换 id 后会留失效腿——
             // 导入收尾把 from/to 任一端已不存在的腿一并清掉
             trafficLegDao.deleteStaleLegs()
         }
-        // 第七轮：导入的旧备份（v1–v3）或缺失 region 的点位 → 后台自愈补齐（无 AK 时静默，下次再试）
-        // 第八轮：导入即点位数据变化 → healthy 标志先置 false（受 2 分钟限速约束，最多晚 2 分钟开补）
+        // 导入的旧备份（v1–v3）或缺失 region 的点位 → 后台自愈补齐（无 AK 时静默，下次再试）
+        // 导入即点位数据变化 → healthy 标志先置 false（受 2 分钟限速约束，最多晚 2 分钟开补）
         regionHealer.markDirty()
         regionHealer.kick()
         return ImportReport(importedPlaces, importedLists, mergedCategories, importedTrips, importedSchedules, skippedSchedules)
@@ -664,8 +712,22 @@ class BackupManager @Inject constructor(
 
     // ---------- 清空 ----------
 
-    /** 清空所有业务数据（内置分类保留 = 种子；§5.2 外键级联会带走 trip_place/schedule/place_list）。 */
-    suspend fun clearAll() {
+    /**
+     * 清空所有业务数据（内置分类保留 = 种子；§5.2 外键级联会带走 trip_place/schedule/place_list）。
+     *
+     * 与 AppFunctions 写入共用 [AppFunctionWriteGate]：清空期间不会有新的账本行/业务行/导航交接插入，
+     * 在途写要么整体先于清空完成（随后被清掉），要么在清空完成后才开始。导航交接的创建
+     * （`prepareNavigation`）在同一把锁内先复核路线方案仍在，清空后不会留下指向已删方案的入口。
+     *
+     * 顺序：确认 token → 导航交接 → 数据库 → 路线方案。前两步失败时数据库尚未清理；
+     * 数据库失败时凭证已全部失效。路线方案（含完整坐标几何）在数据库之后删除，失败会抛出，
+     * 重试清空即可删净。
+     */
+    suspend fun clearAll() = AppFunctionWriteGate.withWriteAccess {
+        // 先作废确认 token 与导航交接：即使随后数据库清理失败，也不会留下可用的危险操作
+        // 凭证或指向旧路线的导航入口。
+        confirmationStore.clear()
+        privateStateCleaner.clearHandoffs()
         db.withTransaction {
             placeDao.deleteAll()
             listDao.deleteAll()
@@ -675,7 +737,10 @@ class BackupManager @Inject constructor(
             tripPlaceDao.deleteAll()
             scheduleDao.deleteAll()
             trafficLegDao.deleteAll() // P7 交通腿缓存：非业务数据，清空时一并清
+            appFunctionLedgerDao.deleteAll() // AppFunctions 请求账本：内部状态，随清空数据一起清
         }
+        // 数据清空后删路线方案；旧 routePlanId 随之失效，不会指向已删除的点位/行程。
+        privateStateCleaner.clearRoutePlans()
     }
 }
 

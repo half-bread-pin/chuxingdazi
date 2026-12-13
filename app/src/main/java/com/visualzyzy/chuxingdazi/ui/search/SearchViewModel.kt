@@ -12,6 +12,7 @@ import com.visualzyzy.chuxingdazi.data.db.entity.ListEntity
 import com.visualzyzy.chuxingdazi.data.db.entity.PlaceEntity
 import com.visualzyzy.chuxingdazi.data.prefs.Prefs
 import com.visualzyzy.chuxingdazi.data.repo.CategoryRepository
+import com.visualzyzy.chuxingdazi.data.repo.CategoryTemplateException
 import com.visualzyzy.chuxingdazi.data.repo.ListRepository
 import com.visualzyzy.chuxingdazi.data.repo.NameConflictException
 import com.visualzyzy.chuxingdazi.data.repo.PlaceRepository
@@ -175,6 +176,7 @@ class SearchViewModel @Inject constructor(
         iconKey: String? = null,
         fieldValuesJson: String = "{}",
         customSchemaJson: String = "[]", // 字段模板升级 §3.1：点位自定义字段定义随添加落库
+        onFieldConflict: (String) -> Unit,
         onDone: (added: Int, coords: DoubleArray) -> Unit,
     ) {
         viewModelScope.launch {
@@ -218,6 +220,9 @@ class SearchViewModel @Inject constructor(
                 added = 1
             } catch (e: com.visualzyzy.chuxingdazi.data.repo.DuplicatePlaceException) {
                 added = 0
+            } catch (e: CategoryTemplateException) {
+                onFieldConflict(e.message ?: "模板字段与点位自定义字段冲突，请更换分类")
+                return@launch
             }
             // 第十六轮：联想结果一般不带省 → 当场逆地理补齐（地区筛选立即可命中）；
             // 并行执行不拖慢返回地图

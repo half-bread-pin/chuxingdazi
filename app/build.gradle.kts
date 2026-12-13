@@ -2,7 +2,6 @@ import java.util.Properties
 
 plugins {
     alias(libs.plugins.android.application)
-    alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.kotlin.serialization)
     alias(libs.plugins.ksp)
@@ -25,14 +24,14 @@ val keystoreProps = Properties().apply {
 
 android {
     namespace = "com.visualzyzy.chuxingdazi"
-    compileSdk = 34
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "com.visualzyzy.chuxingdazi"
         minSdk = 24
         targetSdk = 34
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = 3
+        versionName = "1.2.0"
         multiDexEnabled = true
         // 按 ABI 出小包：-PtargetAbi=arm64-v8a（真机红米）；不传该参数保持 universal 现状
         val targetAbi = (project.findProperty("targetAbi") as? String)?.takeIf { it.isNotBlank() }
@@ -84,9 +83,8 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
         isCoreLibraryDesugaringEnabled = true
     }
-    kotlinOptions {
-        jvmTarget = "17"
-    }
+    // android.kotlinOptions{} 在 AGP 9 内置 Kotlin 后失效；jvmTarget 默认取
+    // compileOptions.targetCompatibility(17)。
     packaging {
         jniLibs {
             // 兜底：方案 A 下全 APK 仅 nav AAR 一份 libtxmapvis.so（无重复），
@@ -96,6 +94,14 @@ android {
     }
     buildFeatures {
         compose = true
+    }
+    // AppFunctions 的 KSP 处理器把函数元数据写成 assets/<xml>，落在
+    // build/generated/ksp/<variant>/resources/assets/。AGP 9 内置 Kotlin 下该目录不会被
+    // 自动并入 assets，必须显式挂到对应 variant 源集（assets 根 = 该 resources/assets 目录），
+    // 否则 APK 里缺 XML、平台发现不到函数。
+    sourceSets {
+        getByName("debug").assets.srcDir(layout.buildDirectory.dir("generated/ksp/debug/resources/assets"))
+        getByName("release").assets.srcDir(layout.buildDirectory.dir("generated/ksp/release/resources/assets"))
     }
     testOptions {
         unitTests {
@@ -174,6 +180,11 @@ dependencies {
     ksp(libs.room.compiler)
     implementation(libs.datastore.preferences)
 
+    // AppFunctions：库 + 编译器分开的两个坐标；KSP 生成具体 Service、模型工厂与 assets XML。
+    // 1.0.0 要求 compileSdk >= 37 且 AGP >= 9.1.0（aar-metadata 自带 minCompileSdk=37）。
+    implementation(libs.androidx.appfunctions)
+    ksp(libs.androidx.appfunctions.compiler)
+
     // JSON（字段模板 field_schema / field_values 编解码，§5.4）
     implementation(libs.kotlinx.serialization.json)
 
@@ -188,4 +199,9 @@ dependencies {
     testImplementation(libs.androidx.test.core)
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.room.testing)
+}
+
+// assets 源集目录在任务执行期才读取，必须让资产合并排在对应 KSP 任务之后。
+tasks.matching { it.name == "mergeDebugAssets" || it.name == "mergeReleaseAssets" }.configureEach {
+    dependsOn(if (name.startsWith("mergeDebug")) "kspDebugKotlin" else "kspReleaseKotlin")
 }

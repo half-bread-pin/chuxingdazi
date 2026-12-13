@@ -56,6 +56,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.visualzyzy.chuxingdazi.data.db.entity.PlaceEntity
 import com.visualzyzy.chuxingdazi.ui.theme.Primary
 import java.time.Instant
 import java.time.LocalDate
@@ -73,7 +74,10 @@ fun NewTripScreen(
     val viewModel: NewTripViewModel = hiltViewModel()
     val places by viewModel.places.collectAsStateWithLifecycle()
     val categories by viewModel.categories.collectAsStateWithLifecycle()
+    val isCreating by viewModel.isCreating.collectAsStateWithLifecycle()
+    val creationError by viewModel.creationError.collectAsStateWithLifecycle()
     val categoriesById = remember(categories) { categories.associateBy { it.id } }
+    val placesById = remember(places) { places.associateBy { it.id } }
 
     var name by remember { mutableStateOf("") }
     var startDate by remember { mutableStateOf<LocalDate?>(null) }
@@ -89,6 +93,7 @@ fun NewTripScreen(
     var startPickFor by remember { mutableStateOf<String?>(null) }
     var endPickFor by remember { mutableStateOf<String?>(null) }
 
+    val formError = newTripFormError(selectedPlaceIds, placesById, placeTimes)
     val dateText = when {
         startDate != null && endDate != null ->
             "${TripTime.dateText(startDate!!)} – ${TripTime.dateText(endDate!!)} · ${
@@ -208,7 +213,7 @@ fun NewTripScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     selectedPlaceIds.forEach { id ->
-                        val place = places.firstOrNull { it.id == id } ?: return@FlowRow
+                        val place = placesById[id]
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
@@ -217,8 +222,9 @@ fun NewTripScreen(
                                 .padding(horizontal = 10.dp, vertical = 6.dp),
                         ) {
                             Text(
-                                text = place.name,
+                                text = place?.name ?: "点位已删除",
                                 fontSize = 12.sp,
+                                color = if (place == null) MaterialTheme.colorScheme.error else Color.Unspecified,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.width(80.dp),
@@ -251,7 +257,7 @@ fun NewTripScreen(
                 // 开始 = 点选时间（24 小时制，可选「全天」= 00:00–24:00）；结束 = 点选时间 + ±1 天跨天；
                 // 持续时间 = 只读计算结果（可为 0，不为负）。结束不得早于开始（点早了自动贴齐开始）。
                 selectedPlaceIds.forEachIndexed { idx, id ->
-                    val place = places.firstOrNull { it.id == id } ?: return@forEachIndexed
+                    val place = placesById[id] ?: return@forEachIndexed
                     val input = placeTimes[id] ?: PlaceTimeInput()
                     val duration = if (input.startMin != null && input.hasEnd) input.endMin - input.startMin else null
                     // 跨天徽标：24:00 当天不算跨天；超过 1440 显示 [+N]
@@ -331,7 +337,8 @@ fun NewTripScreen(
                                 Spacer(modifier = Modifier.height(2.dp))
                                 Row {
                                     val canMinus = input.hasEnd && input.endMin - 1440 >= (input.startMin ?: 0)
-                                    val canPlus = input.hasEnd && input.endMin + 1440 <= (input.startMin ?: 0) + 43200
+                                    val canPlus = input.hasEnd &&
+                                        input.endMin + 1440 <= (input.startMin ?: 0) + MAX_INITIAL_SCHEDULE_MINUTES
                                     Text(
                                         text = "−1天",
                                         fontSize = 10.sp,
@@ -396,22 +403,29 @@ fun NewTripScreen(
             }
 
             // 创建按钮（P31 inset 修复：补 navigationBarsPadding，避免被手势条盖住）
-            Box(
+            Column(
                 modifier = Modifier
                     .navigationBarsPadding()
                     .padding(16.dp),
             ) {
+                (formError ?: creationError)?.let { message ->
+                    Text(
+                        text = message,
+                        color = MaterialTheme.colorScheme.error,
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(bottom = 8.dp),
+                    )
+                }
+                val canCreate = name.isNotBlank() && formError == null && !isCreating
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(48.dp)
                         .background(
-                            if (name.isNotBlank()) Primary else MaterialTheme.colorScheme.surfaceVariant,
+                            if (canCreate) Primary else MaterialTheme.colorScheme.surfaceVariant,
                             RoundedCornerShape(14.dp),
                         )
-                        .clickable(enabled = name.isNotBlank()) {
-                            // P31：已设置完整时间的点位 → 创建时直接落成安排；其余进待安排池
-                            // （第九轮：0 分钟安排（开始=结束）也允许落成安排）
+                        .clickable(enabled = canCreate) {
                             val times = selectedPlaceIds.mapNotNull { id ->
                                 val input = placeTimes[id] ?: return@mapNotNull null
                                 val start = input.startMin ?: return@mapNotNull null
@@ -425,8 +439,8 @@ fun NewTripScreen(
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        text = "创建并开始排布",
-                        color = if (name.isNotBlank()) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+                        text = if (isCreating) "正在创建…" else "创建并开始排布",
+                        color = if (canCreate) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
                         fontSize = 16.sp,
                         fontWeight = FontWeight.SemiBold,
                     )
@@ -677,6 +691,26 @@ data class PlaceTimeInput(
     val endMin: Int = 0,
     val hasEnd: Boolean = false,
 )
+
+private const val MAX_INITIAL_SCHEDULE_MINUTES = 30 * 1440
+
+internal fun newTripFormError(
+    selectedPlaceIds: List<String>,
+    placesById: Map<String, PlaceEntity>,
+    placeTimes: Map<String, PlaceTimeInput>,
+): String? {
+    if (selectedPlaceIds.any { it !in placesById }) {
+        return "有已删除的点位，请移除后再创建"
+    }
+    for (placeId in selectedPlaceIds) {
+        val input = placeTimes[placeId] ?: continue
+        val start = input.startMin ?: continue
+        if (input.hasEnd && input.endMin - start > MAX_INITIAL_SCHEDULE_MINUTES) {
+            return "「${placesById.getValue(placeId).name}」的安排不能超过 30 天，请调整时间"
+        }
+    }
+    return null
+}
 
 private fun minutesToHhmm(total: Int): String =
     "%02d:%02d".format((total % 1440) / 60, total % 60)

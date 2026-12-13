@@ -6,6 +6,9 @@ import com.visualzyzy.chuxingdazi.data.db.ChuxingdaziDatabase
 import com.visualzyzy.chuxingdazi.data.db.TestDb
 import com.visualzyzy.chuxingdazi.data.db.entity.CategoryEntity
 import com.visualzyzy.chuxingdazi.data.db.entity.ListEntity
+import com.visualzyzy.chuxingdazi.data.appfunctions.common.AppFunctionPrivateStateCleaner
+import com.visualzyzy.chuxingdazi.data.appfunctions.common.ConfirmationStore
+import com.visualzyzy.chuxingdazi.data.appfunctions.common.InstallIdentity
 import com.visualzyzy.chuxingdazi.data.repo.RegionHealer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -41,7 +44,20 @@ class BackupImportNameTest {
         val context = ApplicationProvider.getApplicationContext<Context>()
         db = TestDb.create()
         val healer = RegionHealer(db.placeDao(), context, CoroutineScope(SupervisorJob() + Dispatchers.Unconfined))
-        manager = BackupManager(db, healer)
+        manager = BackupManager(
+            db,
+            healer,
+            ConfirmationStore(
+                java.io.File(context.cacheDir, "confirmation-${System.nanoTime()}.json"),
+                InstallIdentity.load(
+                    java.io.File(context.cacheDir, "install-${System.nanoTime()}.json"),
+                ),
+            ),
+            object : AppFunctionPrivateStateCleaner {
+                override suspend fun clearHandoffs() = Unit
+                override suspend fun clearRoutePlans() = Unit
+            },
+        )
     }
 
     @After

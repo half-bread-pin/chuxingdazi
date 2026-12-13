@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- API 36 以下没有平台 AppFunctionService，关闭组件避免被系统/启动器探测。
+         API 36+ 由 values-v36 覆盖为 true。 -->
+    <bool name="enablePlatformAppFunctionService">false</bool>
+</resources>

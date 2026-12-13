@@ -55,6 +55,7 @@ class MapController(context: Context) {
     private var mapView: MapView? = null
     private var removeGeoObserver: (() -> Unit)? = null
     private var firstFixDispatched = false
+    private var pendingStartLocate = false
 
     // 第二十四轮（2026-11-14）：最近一次有效定位的坐标与时刻（elapsedRealtime）。
     // onFirstFix 只发一次（供首次把相机移过去），不能当「定位在持续更新」的信号——
@@ -231,17 +232,30 @@ class MapController(context: Context) {
             override fun onMapStable() = Unit
             override fun onMapStableBy(trigger: com.tencent.tencentmap.mapsdk.maps.model.CameraPosition.Trigger?) = Unit
         })
+        // MapView 异步就绪晚于首次组合：attach 时重放此前记录的渲染上下文与待启动定位，
+        // 避免早到的渲染/定位意图因 mapView 尚未挂载被丢弃。
+        renderContext?.let { ctx ->
+            renderPlaces(ctx.places, ctx.categoriesById, ctx.selectedPlaceId, ctx.filter)
+        }
+        if (pendingStartLocate) {
+            pendingStartLocate = false
+            startLocate()
+        }
     }
 
-    /** 必须在 MapView 销毁前调用（设计文档 §8.3：泄漏/崩溃高发点）。 */
+    /**
+     * 必须在 MapView 销毁前调用（设计文档 §8.3：泄漏/崩溃高发点）。
+     * 幂等且对已销毁 MapView 安全：先清引用，SDK 调用包 runCatching 兜底。
+     */
     fun detach() {
         stopLocate()
         stopMarquee()
         marqueeTargets.clear()
         tappedMarker = null
         tempMarker = null
-        mapView?.map?.setMyLocationEnabled(false)
+        val view = mapView
         mapView = null
+        if (view != null) runCatching { view.map?.setMyLocationEnabled(false) }
     }
 
     fun resume() = mapView?.onResume()
@@ -882,7 +896,11 @@ class MapController(context: Context) {
     }
 
     fun startLocate() {
-        if (mapView == null) return
+        if (mapView == null) {
+            pendingStartLocate = true
+            return
+        }
+        pendingStartLocate = false
         if (removeGeoObserver != null) return
         // 2026-11-19 定案改版（用户定调）：平时链路（本方法/S03 蓝点）直连定位 SDK
         // TencentLocationManager（返回码+error/reason 透明）；导航期（NavGuideActivity）才用
@@ -913,6 +931,7 @@ class MapController(context: Context) {
     }
 
     fun stopLocate() {
+        pendingStartLocate = false
         removeGeoObserver?.invoke()
         removeGeoObserver = null
         firstFixDispatched = false

@@ -61,6 +61,7 @@ import com.visualzyzy.chuxingdazi.data.db.entity.PlaceEntity
 import com.visualzyzy.chuxingdazi.data.db.dao.ScheduleWithTripRow
 import com.visualzyzy.chuxingdazi.data.model.BusinessHoursCodec
 import com.visualzyzy.chuxingdazi.data.model.FieldSchemaCodec
+import com.visualzyzy.chuxingdazi.data.model.excludingCustomFieldKeys
 import com.visualzyzy.chuxingdazi.data.model.FieldType
 import com.visualzyzy.chuxingdazi.data.model.FieldValuesCodec
 import com.visualzyzy.chuxingdazi.ui.trip.TripTime
@@ -600,10 +601,12 @@ private fun FieldRowsGrid(rows: List<FieldRowData>) {
 /** S07 字段卡数据：field_schema × field_values，只出有值的（§5.4 + §6 S07 边界）。
  *  customOnly=true 时数据源换 place.custom_schema（字段模板升级 §3.2）。 */
 private fun buildFieldRows(place: PlaceEntity, category: CategoryEntity?, customOnly: Boolean): List<FieldRowData> {
+    val customFields = FieldSchemaCodec.decode(place.customSchema)
     val schema = if (customOnly) {
-        FieldSchemaCodec.decode(place.customSchema)
+        customFields
     } else {
-        category?.let { FieldSchemaCodec.decode(it.fieldSchema) } ?: return emptyList()
+        category?.let { FieldSchemaCodec.decode(it.fieldSchema).excludingCustomFieldKeys(customFields) }
+            ?: return emptyList()
     }
     val values = FieldValuesCodec.decode(place.fieldValues)
     val todayIdx = java.time.LocalDate.now().dayOfWeek.value % 7 // 本编码约定 0=周日..6=周六

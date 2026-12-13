@@ -1,25 +1,26 @@
 [versions]
-# 2026-11-20 深夜定案（工单回复轮实锤 + 用户拍板构建侧自救）：AGP 8.3~8.5 生成 R 类时
-# 丢弃 nav AAR「R.txt 已声明/res values 无实体」的 37 个 id（步行/骑行引导视图 inflate
-# NoSuchFieldError）；≤8.2.2 按 R.txt 全量生成不受影响（官方 demo 8.2.2+1.8.0 复刻真机
-# 步行/骑行完整跑通）。主工程钉 AGP 8.2.2 直到腾讯官方修复 AAR，届时可恢复 8.5.x。
-agp = "8.2.2"
-kotlin = "2.0.21"
-ksp = "2.0.21-1.0.28"
-hilt = "2.52"
+# AGP 9.1.1 与 compileSdk 37 是 androidx.appfunctions 1.0.0 的硬性要求（AAR 元数据：
+# minCompileSdk=37、minAndroidAppGradlePluginVersion=9.1.0）。AGP 9 内置 Kotlin；KSP 版本
+# 跟 Kotlin 配对（<kotlin 版本>-<ksp 版本>），Hilt、Room 一并升级。
+agp = "9.1.1"
+kotlin = "2.2.10"
+ksp = "2.2.10-2.0.2"
+hilt = "2.59.1"
 hiltNavigationCompose = "1.2.0"
 coreKtx = "1.13.1"
 lifecycle = "2.8.6"
 activityCompose = "1.9.2"
 composeBom = "2024.09.03"
 navigationCompose = "2.8.2"
-room = "2.6.1"
+room = "2.7.0"
 datastore = "1.1.1"
 kotlinxSerializationJson = "1.7.3"
 coroutinesTest = "1.8.1"
 junit = "4.13.2"
-robolectric = "4.13"
+# 保持移除 appfunctions-testing 前实际使用的 Robolectric 版本。
+robolectric = "4.17-beta-3"
 androidxTestCore = "1.6.1"
+appfunctions = "1.0.0"
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
@@ -47,10 +48,11 @@ kotlinx-coroutines-test = { group = "org.jetbrains.kotlinx", name = "kotlinx-cor
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 robolectric = { group = "org.robolectric", name = "robolectric", version.ref = "robolectric" }
 androidx-test-core = { group = "androidx.test", name = "core-ktx", version.ref = "androidxTestCore" }
+androidx-appfunctions = { group = "androidx.appfunctions", name = "appfunctions", version.ref = "appfunctions" }
+androidx-appfunctions-compiler = { group = "androidx.appfunctions", name = "appfunctions-compiler", version.ref = "appfunctions" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }
-kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
 kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }
 kotlin-serialization = { id = "org.jetbrains.kotlin.plugin.serialization", version.ref = "kotlin" }
 ksp = { id = "com.google.devtools.ksp", version.ref = "ksp" }

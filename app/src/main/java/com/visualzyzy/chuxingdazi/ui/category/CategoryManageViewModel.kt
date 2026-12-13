@@ -4,16 +4,37 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.visualzyzy.chuxingdazi.data.db.entity.CategoryEntity
 import com.visualzyzy.chuxingdazi.data.db.entity.PlaceEntity
+import com.visualzyzy.chuxingdazi.data.model.FieldDef
+import com.visualzyzy.chuxingdazi.data.model.FieldSchemaCodec
 import com.visualzyzy.chuxingdazi.data.repo.CategoryRepository
+import com.visualzyzy.chuxingdazi.data.repo.CategoryTemplateException
+import com.visualzyzy.chuxingdazi.data.repo.NameConflictException
 import com.visualzyzy.chuxingdazi.data.repo.PlaceRepository
+import com.visualzyzy.chuxingdazi.data.repo.VersionConflictException
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+
+internal data class CategoryEditorState(
+    val baseline: CategoryEntity? = null,
+    val name: String = baseline?.name.orEmpty(),
+    val iconKey: String = baseline?.iconKey ?: "other_point",
+    val color: String = baseline?.color ?: "#94A3B8",
+    val fields: List<FieldDef> = FieldSchemaCodec.decode(baseline?.fieldSchema ?: "[]"),
+    val saving: Boolean = false,
+    val issue: CategoryEditorIssue? = null,
+)
+
+internal sealed interface CategoryEditorIssue {
+    data class Message(val text: String) : CategoryEditorIssue
+    data class Conflict(val latest: CategoryEntity?) : CategoryEditorIssue
+}
 
 @HiltViewModel
 class CategoryManageViewModel @Inject constructor(
@@ -27,109 +48,88 @@ class CategoryManageViewModel @Inject constructor(
     val places: StateFlow<List<PlaceEntity>> =
         placeRepository.observeAll().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    /** 编辑中的分类 id（S09 底部编辑面板）。 */
-    private val _editingId = MutableStateFlow<String?>(null)
-    val editingId: StateFlow<String?> = _editingId.asStateFlow()
+    private val _editor = MutableStateFlow<CategoryEditorState?>(null)
+    internal val editor = _editor.asStateFlow()
 
-    /**
-     * R15/R16（第七轮 2026-11-06）：「＋ 新建自定义分类」的**未落库草稿**。
-     * 打开面板只设草稿；必须点「保存」才真正 create（落库）；点 X / 返回 = 丢弃草稿。
-     * （旧实现 createNewCustom() 立即建库行，用户不确认也会留下「新分类」——已废弃。）
-     */
-    private val _draft = MutableStateFlow<CategoryEntity?>(null)
-    val draft: StateFlow<CategoryEntity?> = _draft.asStateFlow()
+    fun openEditor(category: CategoryEntity) = showEditor(CategoryEditorState(baseline = category))
 
-    fun openEditor(id: String?) {
-        _editingId.value = id
-        if (id != null) _draft.value = null // 打开已有分类时丢弃未保存草稿
+    fun startCreating() = showEditor(CategoryEditorState())
+
+    fun closeEditor() = showEditor(null)
+
+    private fun showEditor(state: CategoryEditorState?) {
+        if (_editor.value?.saving != true) _editor.value = state
     }
 
-    fun startCreating() {
-        _editingId.value = null
-        _draft.value = CategoryEntity(
-            id = DRAFT_ID,
-            name = "",
-            iconKey = "other_point",
-            color = "#94A3B8",
-            sortIndex = 0,
-            isBuiltin = false,
-            fieldSchema = "[]",
-            createdAt = 0L,
-            updatedAt = 0L,
-        )
+    internal fun editDraft(change: (CategoryEditorState) -> CategoryEditorState) {
+        val current = _editor.value ?: return
+        if (current.saving) return
+        _editor.value = change(current).copy(issue = current.issue as? CategoryEditorIssue.Conflict)
     }
 
-    /** S18（草稿模式）回传的颜色写回草稿，不落库。 */
-    fun updateDraftColor(hex: String) {
-        _draft.value = _draft.value?.copy(color = hex)
-    }
+    fun updateDraftColor(hex: String) = editDraft { it.copy(color = hex) }
 
-    fun cancelCreating() {
-        _draft.value = null
+    fun loadLatestCategory() {
+        val conflict = _editor.value?.issue as? CategoryEditorIssue.Conflict ?: return
+        val latest = conflict.latest ?: return
+        openEditor(latest)
     }
-
-    /**
-     * 保存草稿 = 真正创建。重名 → onNameConflict（不创建）；成功 → onDone（关闭面板）。
-     * schemaJson：模板字段（字段模板升级 §3.4，新建时已加的字段随创建落库）。
-     */
-    fun saveDraft(
-        name: String,
-        iconKey: String,
-        schemaJson: String,
-        onNameConflict: () -> Unit,
-        onDone: () -> Unit,
-    ) {
-        val draftCat = _draft.value ?: return
-        viewModelScope.launch {
-            if (categoryRepository.isNameTaken(name)) {
-                onNameConflict()
-            } else {
-                val created = categoryRepository.create(name, iconKey, draftCat.color)
-                categoryRepository.updateFieldSchema(
-                    created.id,
-                    com.visualzyzy.chuxingdazi.data.model.FieldSchemaCodec.decode(schemaJson),
-                )
-                _draft.value = null
-                onDone()
-            }
-        }
-    }
-
-    suspend fun getCategory(id: String): CategoryEntity? = categoryRepository.getById(id)
 
     suspend fun isNameTaken(name: String, excludeId: String?): Boolean =
         categoryRepository.isNameTaken(name, excludeId)
 
-    fun saveAppearance(id: String, name: String, iconKey: String, color: String, onDone: () -> Unit) {
-        viewModelScope.launch {
-            val current = categoryRepository.getById(id) ?: return@launch
-            categoryRepository.updateAppearance(id, iconKey, color)
-            categoryRepository.rename(id, name)
-            onDone()
+    fun saveEditor() {
+        val draft = _editor.value ?: return
+        if (draft.name.isBlank() || draft.issue is CategoryEditorIssue.Conflict) return
+        submit(draft, failureMessage = "分类保存失败，请重试") {
+            val baseline = draft.baseline
+            val name = draft.name.trim()
+            if (baseline == null) {
+                categoryRepository.create(name, draft.iconKey, draft.color, draft.fields)
+            } else {
+                categoryRepository.updateCategoryVersioned(
+                    categoryId = baseline.id,
+                    expectedUpdatedAt = baseline.updatedAt,
+                    name = name.takeIf { it != baseline.name },
+                    iconKey = draft.iconKey.takeIf { it != baseline.iconKey },
+                    color = draft.color.takeIf { it != baseline.color },
+                    schema = draft.fields.takeIf { it != FieldSchemaCodec.decode(baseline.fieldSchema) },
+                )
+            }
         }
     }
 
-    /** 模板字段增删落库（字段模板升级 §3.4）：repo 单事务更新 schema + 清被删字段的孤儿值。 */
-    fun saveTemplateFields(id: String, schemaJson: String, onDone: () -> Unit) {
-        viewModelScope.launch {
-            categoryRepository.updateTemplateSchema(
-                id,
-                com.visualzyzy.chuxingdazi.data.model.FieldSchemaCodec.decode(schemaJson),
-            )
-            onDone()
+    fun deleteCustom() {
+        val draft = _editor.value ?: return
+        val category = draft.baseline ?: return
+        if (category.isBuiltin || draft.issue is CategoryEditorIssue.Conflict) return
+        submit(draft, failureMessage = "分类删除失败，请重试") {
+            categoryRepository.deleteCustom(category.id, expectedUpdatedAt = category.updatedAt)
         }
     }
 
-    /** 删自定义分类（仓库事务：点位回落 other + 清理孤儿值）。 */
-    fun deleteCustom(id: String, onDone: () -> Unit) {
+    private fun submit(draft: CategoryEditorState, failureMessage: String, write: suspend () -> Unit) {
+        if (draft.saving) return
+        _editor.value = draft.copy(saving = true, issue = null)
         viewModelScope.launch {
-            categoryRepository.deleteCustom(id)
-            onDone()
+            val issue = try {
+                write()
+                null
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (conflict: VersionConflictException) {
+                val latest = draft.baseline?.let { categoryRepository.getById(it.id) }
+                CategoryEditorIssue.Conflict(latest)
+            } catch (duplicate: NameConflictException) {
+                CategoryEditorIssue.Message(duplicate.message ?: "已有同名分类")
+            } catch (invalid: CategoryTemplateException) {
+                CategoryEditorIssue.Message(invalid.message ?: failureMessage)
+            } catch (missing: IllegalArgumentException) {
+                CategoryEditorIssue.Conflict(latest = null)
+            } catch (error: Exception) {
+                CategoryEditorIssue.Message(failureMessage)
+            }
+            _editor.value = issue?.let { draft.copy(issue = it) }
         }
-    }
-
-    companion object {
-        /** 草稿占位 id（不落库，仅用于面板区分「新建」与「编辑已有」。 */
-        const val DRAFT_ID = "__draft__"
     }
 }

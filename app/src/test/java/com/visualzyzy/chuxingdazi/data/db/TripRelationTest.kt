@@ -4,10 +4,12 @@ import com.visualzyzy.chuxingdazi.data.db.dao.PlaceDao
 import com.visualzyzy.chuxingdazi.data.db.dao.ScheduleDao
 import com.visualzyzy.chuxingdazi.data.db.dao.TripDao
 import com.visualzyzy.chuxingdazi.data.db.dao.TripPlaceDao
+import com.visualzyzy.chuxingdazi.data.db.entity.ScheduleEntity
 import com.visualzyzy.chuxingdazi.data.repo.TripRepositoryImpl
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -40,7 +42,7 @@ class TripRelationTest {
     @Before
     fun setUp() {
         db = TestDb.create()
-        tripRepository = TripRepositoryImpl(db, db.tripDao(), db.tripPlaceDao(), db.scheduleDao())
+        tripRepository = TripRepositoryImpl(db, db.tripDao(), db.tripPlaceDao(), db.scheduleDao(), db.placeDao())
         tripPlaceDao = db.tripPlaceDao()
         scheduleDao = db.scheduleDao()
         placeDao = db.placeDao()
@@ -64,11 +66,20 @@ class TripRelationTest {
         placeDao.insert(TestDb.place("p1", "西湖"))
 
         val tripId = tripRepository.create("第二趟", null, null, listOf("p1")).id
-        tripRepository.addPlaces(tripId, listOf("p1"))
-        tripRepository.addPlaces(tripId, listOf("p1"))
+        // 行程关系与安排的写入都走带版本守卫的入口；夹具用当前版本调用，行为与直接写表一致。
+        tripRepository.addPlacesVersioned(tripId, listOf("p1"))
+        tripRepository.addPlacesVersioned(tripId, listOf("p1"))
 
         assertEquals(1, tripPlaceDao.placesForTrip(tripId).size)
     }
+
+    private suspend fun deleteScheduleById(id: String) {
+        tripRepository.deleteScheduleVersioned(id, scheduleDao.getById(id)!!.updatedAt)
+    }
+
+    /** 安排写入以当前行程聚合版本为前置条件，夹具按当前版本调用。 */
+    private suspend fun addSchedule(schedule: ScheduleEntity): Pair<ScheduleEntity, Long> =
+        tripRepository.addScheduleVersioned(schedule, tripDao.getById(schedule.tripId)!!.updatedAt)
 
     @Test
     fun `待安排池只含没有安排的点位`() = runTest {
@@ -76,16 +87,16 @@ class TripRelationTest {
         assertEquals(places, tripRepository.unscheduledPlaces(tripId).map { it.id }.sorted())
 
         // 排了 p1 的第一段后，p1 出池
-        tripRepository.addSchedule(TestDb.schedule("s1", tripId, "p1", "2026-10-31", 570, 600))
+        addSchedule(TestDb.schedule("s1", tripId, "p1", "2026-10-31", 570, 600))
         assertEquals(listOf("p2"), tripRepository.unscheduledPlaces(tripId).map { it.id })
 
         // 同一点位排第二段，池子不变（§6 S14：已安排的不再出现在池里）
-        tripRepository.addSchedule(TestDb.schedule("s2", tripId, "p1", "2026-10-31", 780, 840))
+        addSchedule(TestDb.schedule("s2", tripId, "p1", "2026-10-31", 780, 840))
         assertEquals(listOf("p2"), tripRepository.unscheduledPlaces(tripId).map { it.id })
 
         // 删掉 p1 的全部安排后回到池里（§13：删最后一段后重新出现）
-        tripRepository.deleteSchedule("s1")
-        tripRepository.deleteSchedule("s2")
+        deleteScheduleById("s1")
+        deleteScheduleById("s2")
         assertEquals(places, tripRepository.unscheduledPlaces(tripId).map { it.id }.sorted())
     }
 
@@ -94,7 +105,7 @@ class TripRelationTest {
         placeDao.insert(TestDb.place("p_out", "库外点位"))
         val tripId = tripRepository.create("一日", null, null).id
         val result = runCatching {
-            tripRepository.addSchedule(TestDb.schedule("s1", tripId, "p_out", "2026-10-31", 570, 600))
+            addSchedule(TestDb.schedule("s1", tripId, "p_out", "2026-10-31", 570, 600))
         }
         assertTrue(result.exceptionOrNull() is com.visualzyzy.chuxingdazi.data.repo.InvalidScheduleException)
     }
@@ -106,18 +117,33 @@ class TripRelationTest {
 
         assertTrue(
             runCatching {
-                tripRepository.addSchedule(TestDb.schedule("s1", tripId, "p1", "2026-10-31", 600, 590))
+                addSchedule(TestDb.schedule("s1", tripId, "p1", "2026-10-31", 600, 590))
             }.exceptionOrNull() is com.visualzyzy.chuxingdazi.data.repo.InvalidScheduleException,
         )
         // 决策 #66：0 分钟安排（开始=结束）合法、落库
-        assertNotNull(tripRepository.addSchedule(TestDb.schedule("s0", tripId, "p1", "2026-10-31", 600, 600)))
+        assertNotNull(addSchedule(TestDb.schedule("s0", tripId, "p1", "2026-10-31", 600, 600)))
         assertTrue(
             runCatching {
-                tripRepository.addSchedule(TestDb.schedule("s1", tripId, "p1", "2026-10-31", 600, 600 + 43201))
+                addSchedule(TestDb.schedule("s1", tripId, "p1", "2026-10-31", 600, 600 + 43201))
             }.exceptionOrNull() is com.visualzyzy.chuxingdazi.data.repo.InvalidScheduleException,
         )
         // 跨 30 天（43200 分钟）合法
-        assertNotNull(tripRepository.addSchedule(TestDb.schedule("s2", tripId, "p1", "2026-10-31", 600, 600 + 43200)))
+        assertNotNull(addSchedule(TestDb.schedule("s2", tripId, "p1", "2026-10-31", 600, 600 + 43200)))
+    }
+
+    @Test
+    fun `成员与安排按行程和点位定位，不读到其它行程的安排`() = runTest {
+        val (tripId, _) = seedTripWithTwoPlaces()
+        addSchedule(TestDb.schedule("s1", tripId, "p1", "2026-10-31", 570, 600))
+        val other = tripRepository.create("另一趟", null, null, listOf("p2")).id
+
+        assertTrue(tripRepository.isPlaceInTrip(tripId, "p1"))
+        assertFalse(tripRepository.isPlaceInTrip(tripId, "ghost"))
+        assertFalse(tripRepository.isPlaceInTrip(other, "p1"))
+
+        assertEquals(listOf("s1"), tripRepository.schedulesForTripPlace(tripId, "p1").map { it.id })
+        assertTrue(tripRepository.schedulesForTripPlace(tripId, "p2").isEmpty())
+        assertTrue(tripRepository.schedulesForTripPlace(other, "p2").isEmpty())
     }
 
     @Test
@@ -129,7 +155,7 @@ class TripRelationTest {
         scheduleDao.insert(TestDb.schedule("s2", trip1, "p1", "2026-10-31", 780, 840))
         scheduleDao.insert(TestDb.schedule("s3", trip2, "p1", "2026-11-05", 570, 600))
 
-        tripRepository.removePlace(trip1, "p1")
+        tripRepository.removePlaceVersioned(trip1, "p1", tripDao.getById(trip1)!!.updatedAt)
 
         // 行一：关系与安排全删
         assertNull(tripRepository.schedulesForTrip(trip1).firstOrNull())
@@ -143,7 +169,7 @@ class TripRelationTest {
     @Test
     fun `删行程只删关系与安排，点位保留且行程变空也保留`() = runTest {
         val (tripId, _) = seedTripWithTwoPlaces()
-        tripRepository.addSchedule(TestDb.schedule("s1", tripId, "p1", "2026-10-31", 570, 600))
+        addSchedule(TestDb.schedule("s1", tripId, "p1", "2026-10-31", 570, 600))
 
         tripRepository.delete(tripId)
 
@@ -166,7 +192,7 @@ class TripRelationTest {
 
         val impact = tripRepository.run {
             com.visualzyzy.chuxingdazi.data.repo.PlaceRepositoryImpl(
-                db.placeDao(), db.placeListDao(), db.tripPlaceDao(), db.scheduleDao(), db.trafficLegDao(),
+                db, db.placeDao(), db.placeListDao(), db.tripPlaceDao(), db.scheduleDao(), db.trafficLegDao(),
             ).impactOfDelete("p1")
         }
         assertEquals(2, impact.tripCount)

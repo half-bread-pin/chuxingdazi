@@ -6,12 +6,20 @@ import com.visualzyzy.chuxingdazi.data.tencent.MapController
 import com.visualzyzy.chuxingdazi.data.db.entity.CategoryEntity
 import com.visualzyzy.chuxingdazi.data.db.entity.PlaceEntity
 import com.visualzyzy.chuxingdazi.data.repo.CategoryRepository
+import com.visualzyzy.chuxingdazi.data.repo.CategoryTemplateException
+import com.visualzyzy.chuxingdazi.data.repo.DuplicatePlaceException
 import com.visualzyzy.chuxingdazi.data.repo.PlaceRepository
+import com.visualzyzy.chuxingdazi.data.repo.VersionConflictException
 import dagger.hilt.android.lifecycle.HiltViewModel
 import java.util.UUID
 import javax.inject.Inject
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -31,6 +39,58 @@ class PickPlaceViewModel @Inject constructor(
     // 第六轮（2026-11-06）：S06 地图上也要能看到已有点位标记（显示规则由 S04 筛选设置决定）
     val places: StateFlow<List<PlaceEntity>> =
         placeRepository.observeAll().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    /** 坐标调整失败的一次性提示（版本冲突等），屏层收 Toast。 */
+    private val _writeEvents = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val writeEvents = _writeEvents.asSharedFlow()
+
+    /** 调整坐标提交中：屏层禁用重复提交并显示保存中。 */
+    private val _adjustSaving = MutableStateFlow(false)
+    val adjustSaving: StateFlow<Boolean> = _adjustSaving.asStateFlow()
+
+    /** 调整坐标已保存：由当前屏层消费并走 onSaved，跨配置重建后仍能接续完成回调。 */
+    private val _adjustSaved = MutableStateFlow(false)
+    val adjustSaved: StateFlow<Boolean> = _adjustSaved.asStateFlow()
+
+    fun consumeAdjustSaved() {
+        _adjustSaved.value = false
+    }
+
+    /**
+     * 调整模式保存入口：写入在 viewModelScope 内执行，旋转屏幕/重组不会取消进行中的写事务。
+     * 提交期间忽略重复调用；成功才回调 [onSaved] 并置 [adjustSaved] 供屏层接续，失败由
+     * [writeEvents] 提示并恢复可提交状态。
+     */
+    fun saveAdjustedCoords(
+        placeId: String,
+        lat: Double,
+        lng: Double,
+        address: String?,
+        province: String? = null,
+        city: String? = null,
+        onSaved: (() -> Unit)? = null,
+    ) {
+        if (!_adjustSaving.compareAndSet(false, true)) return
+        viewModelScope.launch {
+            try {
+                val ok = try {
+                    updateCoords(placeId, lat, lng, address, province, city)
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (e: Exception) {
+                    // 未预期的写入失败也必须发出提示，并保持未保存状态且复位可提交。
+                    _writeEvents.tryEmit("位置没有保存，请重试")
+                    false
+                }
+                if (ok) {
+                    _adjustSaved.value = true
+                    onSaved?.invoke()
+                }
+            } finally {
+                _adjustSaving.value = false
+            }
+        }
+    }
 
     suspend fun getPlace(placeId: String): PlaceEntity? = placeRepository.getById(placeId)
 
@@ -98,6 +158,8 @@ class PickPlaceViewModel @Inject constructor(
                 onSaved(place)
             } catch (e: com.visualzyzy.chuxingdazi.data.repo.DuplicatePlaceException) {
                 onDuplicate()
+            } catch (e: CategoryTemplateException) {
+                _writeEvents.tryEmit(e.message ?: "模板字段与点位自定义字段冲突，请更换分类")
             }
         }
     }
@@ -110,29 +172,61 @@ class PickPlaceViewModel @Inject constructor(
             null
         }
 
-    /** 调整模式：只更新坐标与地址（其余字段归 S08 管）。第七轮：坐标变了区域可能也变，一并刷新。 */
-    fun updateCoords(
+    /**
+     * 调整模式：只更新坐标与地址（其余字段归 S08 管）。第七轮：坐标变了区域可能也变，一并刷新。
+     * 等待写入完成并以返回值告知结果：调用方只在成功时关闭页面，失败留在页面收提示。
+     * @return true = 已写入；false = 未写入（点位已删除、版本冲突或同名同坐标冲突，已发提示）
+     */
+    suspend fun updateCoords(
         placeId: String,
         lat: Double,
         lng: Double,
         address: String?,
         province: String? = null,
         city: String? = null,
-    ) {
-        viewModelScope.launch {
-            val current = placeRepository.getById(placeId) ?: return@launch
-            placeRepository.update(
-                current.copy(
+    ): Boolean {
+        val current = placeRepository.getById(placeId)
+        if (current == null) {
+            _writeEvents.tryEmit("点位已被删除，位置没有保存")
+            return false
+        }
+        try {
+            // 读当前版本后立即带版本写入（同进程串行交互，读与写之间没有第二次写入）；
+            // 被抢先时仓储在事务内拒绝，这里提示并按最新数据刷新，不覆盖。
+            placeRepository.updateVersioned(placeId, current.updatedAt) {
+                it.copy(
                     lat = lat,
                     lng = lng,
-                    address = address?.takeIf { it.isNotBlank() } ?: current.address,
-                    province = province ?: current.province,
-                    city = city ?: current.city,
-                    updatedAt = System.currentTimeMillis(),
-                ),
-            )
-            regionHealer.markDirty() // 第八轮：点位数据变了 → healthy 标志置 false（区域可能缺失）
-            regionHealer.kick()
+                    address = address?.takeIf { text -> text.isNotBlank() } ?: it.address,
+                    province = province ?: it.province,
+                    city = city ?: it.city,
+                )
+            }
+        } catch (e: VersionConflictException) {
+            _writeEvents.tryEmit("点位刚被其他操作修改，位置没有保存，请重试")
+            return false
+        } catch (e: IllegalArgumentException) {
+            _writeEvents.tryEmit("点位已被删除，位置没有保存")
+            return false
+        } catch (e: DuplicatePlaceException) {
+            _writeEvents.tryEmit("已存在同名且坐标相同的点位，位置没有保存")
+            return false
         }
+        // 坐标写入已提交；区域刷新只是后置的 best-effort 动作，失败不能回传成「位置没有保存」。
+        try {
+            regionHealer.markDirty() // 点位数据变了 → healthy 标志置 false（区域可能缺失）
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            // 标志写入失败不影响已落库的坐标。
+        }
+        try {
+            regionHealer.kick()
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            // 后台自愈触发失败不影响已落库的坐标。
+        }
+        return true
     }
 }

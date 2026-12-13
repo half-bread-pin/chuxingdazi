@@ -7,11 +7,13 @@ import com.visualzyzy.chuxingdazi.data.repo.DeleteImpact
 import com.visualzyzy.chuxingdazi.data.repo.DuplicatePlaceException
 import com.visualzyzy.chuxingdazi.data.repo.ListRepository
 import com.visualzyzy.chuxingdazi.data.repo.PlaceRepository
+import com.visualzyzy.chuxingdazi.data.repo.VersionConflictException
 import com.visualzyzy.chuxingdazi.data.db.entity.CategoryEntity
 import com.visualzyzy.chuxingdazi.data.db.entity.ListEntity
 import com.visualzyzy.chuxingdazi.data.db.entity.PlaceEntity
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -57,26 +59,34 @@ class MarkerManageViewModel @Inject constructor(
     /** 改清单归属：与目标集合对齐（新增缺失、移除多余），保持其他关联不动。 */
     fun setPlaceLists(placeId: String, currentIds: Set<String>, targetIds: Set<String>) {
         viewModelScope.launch {
-            runCatching {
+            try {
                 (targetIds - currentIds).forEach { listRepository.addPlace(placeId, it) }
                 (currentIds - targetIds).forEach { listRepository.removePlace(placeId, it) }
-            }.onFailure { _message.value = "清单归属更新失败：${it.message}" }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (e: Exception) {
+                _message.value = "清单归属更新失败：${e.message}"
+            }
         }
     }
 
     /** 改名。同点异物重名会被 UNIQUE(name,lat,lng) 兜底拦下（转译为提示）。 */
     fun rename(placeId: String, newName: String) {
         viewModelScope.launch {
-            runCatching {
+            try {
                 val place = placeRepository.getById(placeId) ?: return@launch
-                placeRepository.update(
-                    place.copy(name = newName.trim(), updatedAt = System.currentTimeMillis()),
-                )
-            }.onFailure { e ->
-                _message.value = if (e is DuplicatePlaceException) {
-                    "已存在同名且坐标相同的点位，换个名字"
-                } else {
-                    "改名失败：${e.message}"
+                // 读当前版本后立即带版本写入：同一进程内交互串行，读与写之间没有第二次写入；
+                // 真被抢先时仓储在事务内比对失败，这里转成提示而不是覆盖。
+                placeRepository.updateVersioned(placeId, place.updatedAt) {
+                    it.copy(name = newName.trim())
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (e: Exception) {
+                _message.value = when {
+                    e is VersionConflictException -> "点位刚被其他操作修改，改名没有保存，请重试"
+                    e is DuplicatePlaceException -> "已存在同名且坐标相同的点位，换个名字"
+                    else -> "改名失败：${e.message}"
                 }
             }
         }
@@ -85,12 +95,20 @@ class MarkerManageViewModel @Inject constructor(
     /** 换分类：仅改 category_id（点位回到该分类的图标/颜色渲染），清单与行程安排不动。 */
     fun changeCategory(placeId: String, categoryId: String) {
         viewModelScope.launch {
-            runCatching {
+            try {
                 val place = placeRepository.getById(placeId) ?: return@launch
-                placeRepository.update(
-                    place.copy(categoryId = categoryId, updatedAt = System.currentTimeMillis()),
-                )
-            }.onFailure { _message.value = "换分类失败：${it.message}" }
+                placeRepository.updateVersioned(placeId, place.updatedAt) {
+                    it.copy(categoryId = categoryId)
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (e: Exception) {
+                _message.value = if (e is VersionConflictException) {
+                    "点位刚被其他操作修改，换分类没有保存，请重试"
+                } else {
+                    "换分类失败：${e.message}"
+                }
+            }
         }
     }
 
@@ -101,17 +119,42 @@ class MarkerManageViewModel @Inject constructor(
      */
     fun setIcon(placeId: String, iconKey: String?) {
         viewModelScope.launch {
-            runCatching {
+            try {
                 val place = placeRepository.getById(placeId) ?: return@launch
-                placeRepository.update(
-                    place.copy(iconKey = iconKey?.takeIf { it.isNotBlank() }, updatedAt = System.currentTimeMillis()),
-                )
-            }.onFailure { _message.value = "图标更新失败：${it.message}" }
+                placeRepository.updateVersioned(placeId, place.updatedAt) {
+                    it.copy(iconKey = iconKey?.takeIf { key -> key.isNotBlank() })
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (e: Exception) {
+                _message.value = if (e is VersionConflictException) {
+                    "点位刚被其他操作修改，图标没有保存，请重试"
+                } else {
+                    "图标更新失败：${e.message}"
+                }
+            }
         }
     }
 
     fun setVisited(placeId: String, visited: Boolean) {
-        viewModelScope.launch { runCatching { placeRepository.setVisited(placeId, visited) } }
+        viewModelScope.launch {
+            try {
+                val place = placeRepository.getById(placeId) ?: return@launch
+                // 与旧 setVisited 同语义：到访记 visited_at=now，取消到访清空（updated_at 由仓储推进）
+                val now = System.currentTimeMillis()
+                placeRepository.updateVersioned(placeId, place.updatedAt) {
+                    it.copy(visited = visited, visitedAt = if (visited) now else null)
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (e: Exception) {
+                _message.value = if (e is VersionConflictException) {
+                    "点位刚被其他操作修改，到访状态没有保存，请重试"
+                } else {
+                    "到访状态更新失败：${e.message}"
+                }
+            }
+        }
     }
 
     /**
@@ -119,6 +162,15 @@ class MarkerManageViewModel @Inject constructor(
      * （清单失去该点位、行程安排同步消失，行程本体保留）。
      */
     fun deletePlace(placeId: String) {
-        viewModelScope.launch { runCatching { placeRepository.delete(placeId) } }
+        viewModelScope.launch {
+            try {
+                placeRepository.delete(placeId)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                // 删除失败需要让用户感知，避免点位“点了没反应”。
+                _message.value = "删除失败，请重试"
+            }
+        }
     }
 }

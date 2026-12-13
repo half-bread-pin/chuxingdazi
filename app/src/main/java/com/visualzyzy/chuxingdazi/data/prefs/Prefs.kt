@@ -1,6 +1,9 @@
 package com.visualzyzy.chuxingdazi.data.prefs
 
 import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.doublePreferencesKey
 import androidx.datastore.preferences.core.edit
@@ -9,9 +12,13 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import java.io.File
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.withLock
 
 internal val Context.dataStore by preferencesDataStore(name = "settings")
 
@@ -22,8 +29,65 @@ object Prefs {
     private val KEY_PRIVACY_AGREED = booleanPreferencesKey("privacy_agreed")
     private val KEY_SDK_KEY = stringPreferencesKey("sdk_key")
 
+    // 设备本地授权：允许其他 AI 应用经 AppFunctions 调用本应用功能。默认关闭；
+    // 与隐私同意同类，不进入备份 DTO（BackupManager 只导出业务表）。
+    // 独立存放在 noBackupFilesDir 下的 DataStore 文件，系统自动备份/整机备份不会带走。
+    private val KEY_AI_CONTROL_ENABLED = booleanPreferencesKey("ai_control_enabled")
+
+    private const val AI_CONTROL_STORE_FILE = "ai_control.preferences_pb"
+    private val aiControlStoresLock = Any()
+    private val aiControlStores = HashMap<Context, DataStore<Preferences>>()
+    private val legacyAiControlCleanupLock = kotlinx.coroutines.sync.Mutex()
+    private val legacyAiControlCleaned =
+        java.util.Collections.synchronizedMap(java.util.WeakHashMap<Context, Boolean>())
+
+    private fun aiControlStore(context: Context): DataStore<Preferences> {
+        val appContext = context.applicationContext
+        synchronized(aiControlStoresLock) {
+            return aiControlStores.getOrPut(appContext) {
+                PreferenceDataStoreFactory.create(
+                    produceFile = {
+                        val file = File(appContext.noBackupFilesDir, AI_CONTROL_STORE_FILE)
+                        file.parentFile?.mkdirs()
+                        file
+                    },
+                )
+            }
+        }
+    }
+
+    /**
+     * 清理旧版 settings DataStore 里的 AI 控制键：只删除、不读取其值，绝不把它当作新授权。
+     *
+     * 旧 settings 会随系统自动备份恢复，恢复回来的历史「开」不能代表用户当前主动授权；
+     * 新存储缺失该键时默认关闭，用户需重新手动开启。首次读取/写入在进程级互斥下清理一次。
+     */
+    private suspend fun clearLegacyAiControl(context: Context) {
+        val appContext = context.applicationContext
+        if (legacyAiControlCleaned[appContext] == true) return
+        legacyAiControlCleanupLock.withLock {
+            if (legacyAiControlCleaned[appContext] == true) return
+            context.dataStore.edit { it.remove(KEY_AI_CONTROL_ENABLED) }
+            legacyAiControlCleaned[appContext] = true
+        }
+    }
+
     fun privacyAgreed(context: Context): Flow<Boolean> =
         context.dataStore.data.map { it[KEY_PRIVACY_AGREED] ?: false }
+
+    fun aiControlEnabled(context: Context): Flow<Boolean> {
+        val appContext = context.applicationContext
+        return flow {
+            clearLegacyAiControl(appContext)
+            emitAll(aiControlStore(appContext).data.map { it[KEY_AI_CONTROL_ENABLED] ?: false })
+        }
+    }
+
+    suspend fun setAiControlEnabled(context: Context, enabled: Boolean) {
+        val appContext = context.applicationContext
+        clearLegacyAiControl(appContext)
+        aiControlStore(appContext).edit { it[KEY_AI_CONTROL_ENABLED] = enabled }
+    }
 
     fun sdkKey(context: Context): Flow<String?> =
         context.dataStore.data.map { it[KEY_SDK_KEY] }

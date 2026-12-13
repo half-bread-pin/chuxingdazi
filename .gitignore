@@ -1,6 +1,7 @@
 # ---- 已有：隐私 / 密钥 / 本地大目录 ----
 .mimosa
 .zcode
+.workbuddy
 designs/
 keystore/
 baidu-sdk/

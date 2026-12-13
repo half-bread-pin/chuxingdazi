@@ -69,4 +69,25 @@ class BackupDtoTest {
             obj["customSchema"]!!.jsonArray[0].jsonObject["type"]!!.jsonPrimitive.content,
         )
     }
+
+    /**
+     * P9：`ai_control_enabled` 是设备本地授权（与隐私同意同类），不进备份。
+     * 导出走 [BackupFile] DTO 全量序列化，根键集合由 DTO 字段决定；这里锁死根键，
+     * 防止将来把 Prefs 或授权状态混进导出。
+     */
+    @Test
+    fun `备份根键不含设备本地授权 ai_control_enabled`() {
+        val encoded = json.encodeToString(BackupFile.serializer(), BackupFile(exportedAt = 0L))
+        val rootKeys = Json.parseToJsonElement(encoded).jsonObject.keys
+
+        assertEquals(
+            setOf(
+                "format", "version", "exportedAt", "categories", "lists", "places",
+                "placeLists", "trips", "tripPlaces", "schedules", "packingItems",
+            ),
+            rootKeys,
+        )
+        assertTrue(rootKeys.none { it.contains("ai_control") })
+        assertTrue(!encoded.contains("ai_control_enabled"))
+    }
 }

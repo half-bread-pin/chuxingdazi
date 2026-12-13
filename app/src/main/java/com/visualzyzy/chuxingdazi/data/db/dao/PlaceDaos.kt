@@ -50,6 +50,47 @@ interface PlaceDao {
     @Query("SELECT * FROM place WHERE category_id = :categoryId ORDER BY created_at DESC")
     suspend fun getByCategory(categoryId: String): List<PlaceEntity>
 
+    /**
+     * 点位分页（AppFunctions `getPlaces`）：过滤、稳定排序与 `LIMIT/OFFSET` 全部在 SQL 内完成。
+     *
+     * 所有外部值都是命名参数绑定，SQL 文本不拼接任何调用方输入。`pattern` 由仓库层把
+     * `\`、`%`、`_` 转义后包成 `%...%`；这里固定 `ESCAPE '\'`，让通配符按字面字符匹配。
+     * 过滤谓词必须与 [countPlaces] 逐字一致，否则总数与页内容会错位。
+     */
+    @Query(
+        "SELECT p.* FROM place p WHERE " +
+            "(:categoryId IS NULL OR p.category_id = :categoryId) AND " +
+            "(:visited IS NULL OR p.visited = :visited) AND " +
+            "(:pattern IS NULL OR p.name LIKE :pattern ESCAPE '\\') AND " +
+            "(:listId IS NULL OR p.id IN " +
+            "(SELECT pl.place_id FROM place_list pl WHERE pl.list_id = :listId)) " +
+            "ORDER BY p.created_at DESC, p.id ASC LIMIT :limit OFFSET :offset",
+    )
+    suspend fun pagePlaces(
+        categoryId: String?,
+        visited: Boolean?,
+        pattern: String?,
+        listId: String?,
+        limit: Int,
+        offset: Int,
+    ): List<PlaceEntity>
+
+    /** [pagePlaces] 的计数版：谓词逐字一致，不带排序与分页。 */
+    @Query(
+        "SELECT COUNT(*) FROM place p WHERE " +
+            "(:categoryId IS NULL OR p.category_id = :categoryId) AND " +
+            "(:visited IS NULL OR p.visited = :visited) AND " +
+            "(:pattern IS NULL OR p.name LIKE :pattern ESCAPE '\\') AND " +
+            "(:listId IS NULL OR p.id IN " +
+            "(SELECT pl.place_id FROM place_list pl WHERE pl.list_id = :listId))",
+    )
+    suspend fun countPlaces(
+        categoryId: String?,
+        visited: Boolean?,
+        pattern: String?,
+        listId: String?,
+    ): Int
+
     /** POI uid 查重（S05：命中提示「已在库」，非唯一索引）。 */
     @Query("SELECT * FROM place WHERE poi_uid = :poiUid LIMIT 1")
     suspend fun findByPoiUid(poiUid: String): PlaceEntity?
@@ -57,10 +98,6 @@ interface PlaceDao {
     /** 同名点位（应用层再按距离 <5m 硬拦；SQL 算不了球面距离，Kotlin 侧过滤）。 */
     @Query("SELECT * FROM place WHERE name = :name")
     suspend fun findSameName(name: String): List<PlaceEntity>
-
-    /** 第十六轮：visited=true 时记 visited_at，取消到访清空（updated_at 照常刷新——这是用户动作）。 */
-    @Query("UPDATE place SET visited = :visited, visited_at = :visitedAt, updated_at = :now WHERE id = :id")
-    suspend fun setVisited(id: String, visited: Boolean, visitedAt: Long?, now: Long)
 
     @Query("SELECT COUNT(*) FROM place WHERE category_id = :categoryId")
     suspend fun countByCategory(categoryId: String): Int
@@ -73,7 +110,7 @@ interface PlaceDao {
     @Query("SELECT COUNT(*) FROM place")
     suspend fun countAll(): Int
 
-    // ---- 区域记录（第七轮 2026-11-06）----
+    // ---- 区域记录 ----
     // 「省份表 / 省份-城市记录表」= 下面的 GROUP BY 聚合（走 idx_place_region 覆盖索引，索引扫描不回表）；
     // 「省份-点位 / 城市-点位记录表」= place 行本体（province/city 列），按区域查点位走同一索引。
 
@@ -93,7 +130,7 @@ interface PlaceDao {
     )
     fun observeProvinceCityCounts(): Flow<List<RegionCityCountRow>>
 
-    /** 自愈（第七轮）：region 还没回填的点位，分批取。 */
+    /** 自愈：region 还没回填的点位，分批取。 */
     @Query(
         "SELECT * FROM place WHERE province IS NULL OR province = '' OR city IS NULL OR city = '' " +
             "ORDER BY created_at DESC LIMIT :limit",
@@ -103,22 +140,22 @@ interface PlaceDao {
     @Query("SELECT COUNT(*) FROM place WHERE province IS NULL OR province = '' OR city IS NULL OR city = ''")
     suspend fun countMissingRegion(): Int
 
-    /** S04「地区未知」胶囊（第十六轮）：region 信息不全的点位数，实时流。 */
+    /** S04「地区未知」胶囊：region 信息不全的点位数，实时流。 */
     @Query("SELECT COUNT(*) FROM place WHERE province IS NULL OR province = '' OR city IS NULL OR city = ''")
     fun observeUnknownRegionCount(): Flow<Int>
 
     /**
-     * 自愈回填一行的 province/city（第十六轮：不再刷新 updated_at——后台自愈不该把
-     * 「最近编辑」类排序/展示打乱； province/city 不是用户编辑的内容）。
+     * 自愈回填一行的 province/city：不刷新 updated_at——后台自愈不该把「最近编辑」类
+     * 排序/展示打乱；province/city 不是用户编辑的内容。
      */
     @Query("UPDATE place SET province = :province, city = :city WHERE id = :id")
     suspend fun setRegion(id: String, province: String?, city: String?)
 }
 
-/** 「省份表」聚合行（第七轮）：name=省份名，placeCount=该省已有点位数。 */
+/** 「省份表」聚合行：name=省份名，placeCount=该省已有点位数。 */
 data class RegionCountRow(val name: String, val placeCount: Int)
 
-/** 「省份-城市记录表」聚合行（第七轮）。 */
+/** 「省份-城市记录表」聚合行。 */
 data class RegionCityCountRow(
     val province: String,
     val city: String,
@@ -147,7 +184,7 @@ interface PlaceListDao {
     )
     suspend fun placesInList(listId: String): List<PlaceInListRow>
 
-    /** S28 清单详情（第七轮）：清单内点位的实时流（JOIN 同时观察 place/place_list 两表）。 */
+    /** S28 清单详情：清单内点位的实时流（JOIN 同时观察 place/place_list 两表）。 */
     @Query(
         "SELECT p.*, pl.added_at AS added_at_in_list FROM place_list pl " +
             "JOIN place p ON p.id = pl.place_id WHERE pl.list_id = :listId " +
@@ -162,8 +199,26 @@ interface PlaceListDao {
     @Query("SELECT COUNT(*) FROM place_list WHERE list_id = :listId")
     suspend fun countInList(listId: String): Int
 
+    @Query("SELECT * FROM place_list WHERE list_id = :listId ORDER BY place_id")
+    suspend fun relationsForList(listId: String): List<PlaceListEntity>
+
+    /** 点位是否已在清单里；只做存在性判断，不读出整张关系表。 */
+    @Query("SELECT EXISTS(SELECT 1 FROM place_list WHERE place_id = :placeId AND list_id = :listId)")
+    suspend fun isPlaceInList(placeId: String, listId: String): Boolean
+
+    /** 删点位预检：该点位当前在多少个清单里（deletePlace 的影响面之一）。 */
+    @Query("SELECT COUNT(*) FROM place_list WHERE place_id = :placeId")
+    suspend fun countForPlace(placeId: String): Int
+
+    @Query("SELECT * FROM place_list WHERE place_id = :placeId ORDER BY list_id")
+    suspend fun relationsForPlace(placeId: String): List<PlaceListEntity>
+
     @Query("DELETE FROM place_list WHERE list_id = :listId")
     suspend fun deleteAllForList(listId: String)
+
+    /** deletePlace 事务的一半：删该点位的全部清单关系（点位与清单本体保留）。 */
+    @Query("DELETE FROM place_list WHERE place_id = :placeId")
+    suspend fun deleteAllForPlace(placeId: String)
 
     /** 备份导出：全部点位↔清单关联。 */
     @Query("SELECT place_id AS place_id, list_id AS list_id, added_at AS added_at FROM place_list")

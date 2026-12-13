@@ -147,47 +147,75 @@ private fun PreviewContent(snap: RoutePreviewStore.Snapshot, onClose: () -> Unit
     var selected by remember { mutableIntStateOf(snap.selectedIndex) }
     var focusStep by remember { mutableStateOf<Int?>(null) }
     val mapController = remember { RouteMapController() }
+    var mapRetryToken by remember { mutableStateOf(0) }
+    val mapState = com.visualzyzy.chuxingdazi.ui.map.rememberTencentMapState(context, mapRetryToken)
+    var mapAttached by remember(mapState) { mutableStateOf(false) }
     val scheme = snap.schemes.getOrNull(selected) ?: snap.schemes.firstOrNull()
 
     Box(modifier = Modifier.fillMaxSize()) {
         // 地图（与 S10/S26 同架构：每页自己的 MapView 实例 + RouteMapController）
-        val mapView = com.visualzyzy.chuxingdazi.ui.map.rememberTencentMapView(context)
-        if (mapView == null) {
-            Text(text = "地图引擎不可用", modifier = Modifier.align(Alignment.Center))
-        } else {
-            AndroidView(
-                modifier = Modifier.fillMaxSize(),
-                factory = {
-                    // 腾讯版：SDK 缩放控件在 RouteMapController.attach 内关（uiSettings）
-                    mapController.attach(mapView)
-                    mapView
-                },
-            )
-            // 2026-11-18 修复 S30 底图空白（真机首测实锤，同决策 #108 根因）：
-            // 代码创建的腾讯 MapView 必须转发 onStart/onResume 才启动渲染管线，
-            // 否则只有路线层自绘、底图瓦片全不渲染。
-            val lifecycle = androidx.compose.ui.platform.LocalLifecycleOwner.current.lifecycle
-            DisposableEffect(lifecycle) {
-                val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
-                    when (event) {
-                        androidx.lifecycle.Lifecycle.Event.ON_START -> runCatching { mapView.onStart() }
-                        androidx.lifecycle.Lifecycle.Event.ON_RESUME -> runCatching { mapView.onResume() }
-                        androidx.lifecycle.Lifecycle.Event.ON_PAUSE -> runCatching { mapView.onPause() }
-                        androidx.lifecycle.Lifecycle.Event.ON_STOP -> runCatching { mapView.onStop() }
-                        else -> Unit
-                    }
+        when (val state = mapState) {
+            is com.visualzyzy.chuxingdazi.ui.map.TencentMapState.Loading -> {
+                Box(modifier = Modifier.fillMaxSize())
+            }
+
+            is com.visualzyzy.chuxingdazi.ui.map.TencentMapState.Failed -> {
+                Column(
+                    modifier = Modifier.align(Alignment.Center),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Text(text = "地图引擎不可用")
+                    Text(
+                        text = "重试",
+                        color = Primary,
+                        modifier = Modifier
+                            .clickable { mapRetryToken++ }
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                    )
                 }
-                lifecycle.addObserver(observer)
-                onDispose {
-                    lifecycle.removeObserver(observer)
-                    mapController.detach()
-                    runCatching { mapView.onDestroy() }
+            }
+
+            is com.visualzyzy.chuxingdazi.ui.map.TencentMapState.Ready -> {
+                val mapView = state.mapView
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = {
+                        // 腾讯版：SDK 缩放控件在 RouteMapController.attach 内关（uiSettings）
+                        mapController.attach(mapView)
+                        com.visualzyzy.chuxingdazi.ui.map.registerTencentMapDetachHook(
+                            mapView,
+                            mapController::detach,
+                        )
+                        mapView
+                    },
+                )
+                // 代码创建的腾讯 MapView 必须转发 onStart/onResume 才启动渲染管线，
+                // 否则只有路线层自绘、底图瓦片全不渲染。
+                val lifecycle = androidx.compose.ui.platform.LocalLifecycleOwner.current.lifecycle
+                DisposableEffect(lifecycle, mapView) {
+                    val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+                        when (event) {
+                            androidx.lifecycle.Lifecycle.Event.ON_START -> runCatching { mapView.onStart() }
+                            androidx.lifecycle.Lifecycle.Event.ON_RESUME -> runCatching { mapView.onResume() }
+                            androidx.lifecycle.Lifecycle.Event.ON_PAUSE -> runCatching { mapView.onPause() }
+                            androidx.lifecycle.Lifecycle.Event.ON_STOP -> runCatching { mapView.onStop() }
+                            else -> Unit
+                        }
+                    }
+                    lifecycle.addObserver(observer)
+                    mapAttached = true
+                    onDispose {
+                        mapAttached = false
+                        lifecycle.removeObserver(observer)
+                        com.visualzyzy.chuxingdazi.ui.map.destroyTencentMapView(mapView)
+                    }
                 }
             }
         }
 
         // 分段画线 + 起终点/途经标记 + 相机（进页 / 切方案 / 点行程链行）
-        LaunchedEffect(selected, focusStep) {
+        LaunchedEffect(mapAttached, selected, focusStep) {
+            if (!mapAttached) return@LaunchedEffect
             val s = scheme ?: return@LaunchedEffect
             mapController.clear()
             mapController.drawSchemeSteps(s, snap.mode, focusStep)

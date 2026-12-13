@@ -19,6 +19,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.visualzyzy.chuxingdazi.data.common.NameWidth
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -38,8 +39,8 @@ import kotlinx.coroutines.launch
  */
 object NameLimit {
 
-    /** 名称最大宽度（单位 = 中文汉字）。 */
-    const val MAX_WIDTH = 40f
+    /** 名称最大宽度（单位 = 中文汉字）。宽度语义见 [NameWidth]。 */
+    const val MAX_WIDTH = NameWidth.DEFAULT_MAX_WIDTH
 
     /** Toast 防重窗口（毫秒）。 */
     private const val BLOCK_MS = 3000L
@@ -67,34 +68,17 @@ object NameLimit {
         return truncateTo(text, maxWidth)
     }
 
-    /** 字符宽度（单位 = 中文汉字）：半角 0.5，中文/全角/其余字符 1。 */
-    fun charWidth(c: Char): Float = when {
-        c.code in 0x20..0x2E7F -> 0.5f // ASCII / 拉丁 / 半角标点
-        else -> 1f                     // 中文汉字、全角符号、emoji 等
-    }
+    /** 字符宽度（单位 = 中文汉字）：委托 [NameWidth]。 */
+    fun charWidth(c: Char): Float = NameWidth.charWidth(c)
 
-    /** 文本总宽度（单位 = 中文汉字）。 */
-    fun widthOf(text: String): Float {
-        var w = 0f
-        for (c in text) w += charWidth(c)
-        return w
-    }
+    /** 文本总宽度（单位 = 中文汉字）：委托 [NameWidth]。 */
+    fun widthOf(text: String): Float = NameWidth.widthOf(text)
 
     /** 截断到宽度 ≤ 上限（保证逐字累加不超界）。 */
-    fun truncateToLimit(text: String): String = truncateTo(text, MAX_WIDTH)
+    fun truncateToLimit(text: String): String = NameWidth.truncateToDefault(text)
 
     /** 截断到指定宽度上限（clampTo 与存储层兜底共用同一份宽度语义）。 */
-    fun truncateTo(text: String, maxWidth: Float): String {
-        var w = 0f
-        val sb = StringBuilder()
-        for (c in text) {
-            val cw = charWidth(c)
-            if (w + cw > maxWidth) break
-            w += cw
-            sb.append(c)
-        }
-        return sb.toString()
-    }
+    fun truncateTo(text: String, maxWidth: Float): String = NameWidth.truncateTo(text, maxWidth)
 
     /** 提示一次超长（Toast，不抢焦点；窗口期内不重复弹）。 */
     private fun triggerBlock(message: String) {

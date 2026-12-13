@@ -4,6 +4,7 @@ import androidx.room.Database
 import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import com.visualzyzy.chuxingdazi.data.db.dao.AppFunctionRequestLedgerDao
 import com.visualzyzy.chuxingdazi.data.db.dao.CategoryDao
 import com.visualzyzy.chuxingdazi.data.db.dao.ListDao
 import com.visualzyzy.chuxingdazi.data.db.dao.PackingDao
@@ -14,6 +15,7 @@ import com.visualzyzy.chuxingdazi.data.db.dao.TrafficLegDao
 import com.visualzyzy.chuxingdazi.data.db.dao.TripDao
 import com.visualzyzy.chuxingdazi.data.db.dao.DistrictDao
 import com.visualzyzy.chuxingdazi.data.db.dao.TripPlaceDao
+import com.visualzyzy.chuxingdazi.data.db.entity.AppFunctionRequestLedgerEntity
 import com.visualzyzy.chuxingdazi.data.db.entity.CategoryEntity
 import com.visualzyzy.chuxingdazi.data.db.entity.DistrictEntity
 import com.visualzyzy.chuxingdazi.data.db.entity.ListEntity
@@ -41,11 +43,13 @@ import com.visualzyzy.chuxingdazi.data.db.entity.TripPlaceEntity
         TrafficLegCacheEntity::class,
         DistrictEntity::class,
         PackingItemEntity::class,
+        AppFunctionRequestLedgerEntity::class,
     ],
-    version = 10,
+    version = 11,
     exportSchema = true,
 )
 abstract class ChuxingdaziDatabase : RoomDatabase() {
+    abstract fun appFunctionRequestLedgerDao(): AppFunctionRequestLedgerDao
     abstract fun categoryDao(): CategoryDao
     abstract fun districtDao(): DistrictDao
     abstract fun listDao(): ListDao
@@ -232,6 +236,30 @@ abstract class ChuxingdaziDatabase : RoomDatabase() {
                         "ON UPDATE NO ACTION ON DELETE CASCADE)",
                 )
                 db.execSQL("CREATE INDEX IF NOT EXISTS `idx_packing_trip` ON `packing_item` (`trip_id`, `sort_order`)")
+            }
+        }
+
+        /**
+         * v11：新增 AppFunctions 请求账本内部表（app_function_request_ledger）。
+         * 纯新建表 + 唯一索引，不改任何既有业务表；与 Room 导出 schema 的 DDL 逐字同构。
+         * `(function_name, request_id)` 唯一支撑同一请求的幂等重放；created_at 用于 24 小时清理。
+         */
+        val MIGRATION_10_11 = object : Migration(10, 11) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `app_function_request_ledger` (" +
+                        "`id` TEXT NOT NULL, " +
+                        "`function_name` TEXT NOT NULL, " +
+                        "`request_id` TEXT NOT NULL, " +
+                        "`params_digest` TEXT NOT NULL, " +
+                        "`result_json` TEXT NOT NULL, " +
+                        "`created_at` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`id`))",
+                )
+                db.execSQL(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS `idx_appfn_ledger_function_request` " +
+                        "ON `app_function_request_ledger` (`function_name`, `request_id`)",
+                )
             }
         }
     }

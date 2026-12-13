@@ -89,7 +89,7 @@ class PackingRepositoryTest {
         assertEquals(2, count.total)
         assertEquals(0, count.done)
 
-        repo.setDone(a.id, true)
+        repo.setDoneVersioned(a.id, a.updatedAt, true)
         count = withTimeout(5_000) { repo.observeCount("t1").first { it.done == 1 } }
         assertEquals(2, count.total)
         assertEquals(1, count.done)
@@ -110,7 +110,7 @@ class PackingRepositoryTest {
         repo.addItem("t1", "A")
         val b = repo.addItem("t1", "B")!!
         repo.addItem("t1", "C")
-        repo.setDone(b.id, true)
+        repo.setDoneVersioned(b.id, b.updatedAt, true)
         val doneB = db.packingDao().getById(b.id)!!
 
         repo.deleteItem(b.id)

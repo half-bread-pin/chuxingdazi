@@ -63,11 +63,14 @@ class RouteMapController {
         }
     }
 
+    /**
+     * 幂等且对已销毁 MapView 安全：清引用先行，清理覆盖物包 runCatching 兜底。
+     */
     fun detach() {
-        clear()
+        mapView = null
+        runCatching { clear() }
         // 腾讯 BitmapDescriptor 无 recycle 语义，纹理缓存随 GC 回收
         chevronCache.clear()
-        mapView = null
     }
 
     val center: LatLng?
