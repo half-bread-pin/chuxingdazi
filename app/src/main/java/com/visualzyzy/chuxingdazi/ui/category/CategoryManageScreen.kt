@@ -30,7 +30,9 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -38,6 +40,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -48,11 +51,22 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.visualzyzy.chuxingdazi.data.db.entity.CategoryEntity
@@ -61,41 +75,32 @@ import com.visualzyzy.chuxingdazi.data.model.FieldSchemaCodec
 import com.visualzyzy.chuxingdazi.ui.common.IconGridSections
 import kotlinx.coroutines.flow.StateFlow
 
-/**
- * S09 分类管理（§6 S09）：列表 + 底部编辑面板（名称/40 图标网格/颜色→S18/字段只读/删除）。
- *
- * 第七轮（2026-11-06）：
- * - R12：根布局避让系统导航栏（navigationBarsPadding，跟随系统导航方式自适应）。
- * - R13：顶部说明 = 「内置分类可改图标/颜色/名称，不可删除」（原底部文案），底部说明删除。
- * - R14：面板「颜色」→「图标背景颜色」。
- * - R15/R16：「＋ 新建自定义分类」改为**草稿制**——打开与已有分类同款编辑面板（无垃圾桶、
- *   保存占整行），点「保存」才落库；X / 返回 = 丢弃草稿回 S09。不再出现「未确认也建出分类」。
- * - R17：面板弹出期间系统返回键 = 关闭面板回 S09（不再退出 S09）。
- */
 @Composable
 fun CategoryManageScreen(
     onClose: () -> Unit,
     draftColorFlow: StateFlow<String>,
     onConsumeDraftColor: () -> Unit,
-    onPickDraftColor: (categoryId: String?, initialHex: String) -> Unit,
+    onPickDraftColor: (categoryId: String?, initialHex: String, expectedVersion: Long?) -> Unit,
 ) {
     val viewModel: CategoryManageViewModel = hiltViewModel()
 
     val categories by viewModel.categories.collectAsStateWithLifecycle()
     val places by viewModel.places.collectAsStateWithLifecycle()
     val editor by viewModel.editor.collectAsStateWithLifecycle()
+    val feedback by viewModel.feedback.collectAsStateWithLifecycle()
     val draft = editor
     val baseline = draft?.baseline
     val conflict = draft?.issue as? CategoryEditorIssue.Conflict
     var showDeleteConfirm by remember(baseline) { mutableStateOf(false) }
     var nameConflict by remember(baseline, draft?.name) { mutableStateOf(false) }
+    var nameCheckFailed by remember(baseline, draft?.name) { mutableStateOf(false) }
     var showAddFieldDialog by remember(baseline) { mutableStateOf(false) }
     var pendingDeleteField by remember(baseline) { mutableStateOf<FieldDef?>(null) }
 
     val draftColor by draftColorFlow.collectAsStateWithLifecycle()
     LaunchedEffect(draftColor) {
         if (draftColor.isNotBlank()) {
-            viewModel.updateDraftColor(draftColor)
+            viewModel.acceptColorResult(draftColor)
             onConsumeDraftColor()
         }
     }
@@ -103,12 +108,14 @@ fun CategoryManageScreen(
     LaunchedEffect(draft?.name, baseline) {
         val name = draft?.name?.trim().orEmpty()
         if (name.isNotEmpty() && name != baseline?.name) {
-            nameConflict = viewModel.isNameTaken(name, baseline?.id)
+            try {
+                nameConflict = viewModel.isNameTaken(name, baseline?.id)
+            } catch (cancel: kotlinx.coroutines.CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                nameCheckFailed = true
+            }
         }
-    }
-
-    androidx.activity.compose.BackHandler(enabled = draft != null) {
-        viewModel.closeEditor()
     }
 
     // BoxWithConstraints（2026-11-19）：编辑面板限高 = 容器高 − 状态栏——98 图标网格全展开时
@@ -135,21 +142,17 @@ fun CategoryManageScreen(
                     .padding(horizontal = 16.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                    contentDescription = "返回",
-                    modifier = Modifier
-                        .size(26.dp)
-                        .clickable(onClick = onClose),
-                )
+                IconButton(onClick = onClose) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+                }
                 Text(
                     text = "分类管理",
                     fontSize = 17.sp,
                     fontWeight = FontWeight.SemiBold,
                     textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).semantics { heading() },
                 )
-                Spacer(modifier = Modifier.width(26.dp))
+                Spacer(modifier = Modifier.width(48.dp))
             }
             // R13（第七轮）：说明文案移到顶部（原底部文案），底部说明删除
             Text(
@@ -159,6 +162,9 @@ fun CategoryManageScreen(
                 modifier = Modifier.padding(horizontal = 16.dp),
             )
             Spacer(modifier = Modifier.height(10.dp))
+            feedback?.let { message ->
+                Text(message, modifier = Modifier.padding(horizontal = 16.dp).semantics { liveRegion = LiveRegionMode.Polite })
+            }
 
             // 分类列表卡片（§6 S09 布局 3）
             LazyColumn(
@@ -246,15 +252,25 @@ fun CategoryManageScreen(
         // 底部编辑面板（§6 S09 布局 5）：编辑已有 与 新建草稿 共用同一形态
         // R16：新建时无垃圾桶，保存占一整行
         if (draft != null) {
+            val panelTitle = baseline?.let { "编辑分类「${it.name}」" } ?: "新建自定义分类"
+            Dialog(
+                onDismissRequest = viewModel::closeEditor,
+                properties = DialogProperties(
+                    usePlatformDefaultWidth = false,
+                    dismissOnBackPress = !draft.saving,
+                    dismissOnClickOutside = !draft.saving,
+                ),
+            ) {
+                val window = (LocalView.current.parent as? DialogWindowProvider)?.window
+                SideEffect { window?.setGravity(android.view.Gravity.BOTTOM) }
             Surface(
                 shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
                 color = MaterialTheme.colorScheme.surface,
                 shadowElevation = 8.dp,
                 modifier = Modifier
-                    .align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    // 2026-11-19：顶边永不进入系统状态栏区域（用户定调）；超高内容面板内滚动
-                    .heightIn(max = panelMaxHeightDp),
+                    .heightIn(max = panelMaxHeightDp)
+                    .semantics { paneTitle = panelTitle },
             ) {
                 val panelScrollState = rememberScrollState()
                 Column(
@@ -262,8 +278,12 @@ fun CategoryManageScreen(
                         .verticalScroll(panelScrollState)
                         .padding(16.dp),
                 ) {
-                    // 名称 + 关闭
                     Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(panelTitle, modifier = Modifier.weight(1f).semantics { heading() }, fontWeight = FontWeight.SemiBold)
+                        IconButton(onClick = viewModel::closeEditor, enabled = !draft.saving) {
+                            Icon(Icons.Filled.Close, contentDescription = "关闭分类编辑")
+                        }
+                    }
                         OutlinedTextField(
                             value = draft.name,
                             onValueChange = { name ->
@@ -271,27 +291,17 @@ fun CategoryManageScreen(
                             },
                             readOnly = draft.saving,
                             singleLine = true,
-                            // 2026-11-22 修复 #8：空框无提示看不出是名称框——补 placeholder
-                            //（S05c/S06/S08 的 NewCategoryDialog 已有「例：咖啡馆」，本面板是唯一漏网）
-                            placeholder = { Text("分类名称", fontSize = 13.sp) },
+                            label = { Text("分类名称") },
+                            isError = nameConflict,
                             shape = RoundedCornerShape(11.dp),
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.fillMaxWidth(),
                         )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Icon(
-                            imageVector = Icons.Filled.Close,
-                            contentDescription = "关闭",
-                            modifier = Modifier
-                                .size(24.dp)
-                                .clickable(enabled = !draft.saving, onClick = viewModel::closeEditor),
-                        )
-                    }
-                    if (nameConflict) {
+                    if (nameConflict || nameCheckFailed) {
                         Text(
-                            text = "已有同名分类",
+                            text = if (nameConflict) "已有同名分类" else "无法预先检查名称，保存时将重新校验",
                             fontSize = 11.5.sp,
                             color = MaterialTheme.colorScheme.error,
-                            modifier = Modifier.padding(top = 4.dp),
+                            modifier = Modifier.padding(top = 4.dp).semantics { liveRegion = LiveRegionMode.Polite },
                         )
                     }
                     Spacer(modifier = Modifier.height(12.dp))
@@ -333,15 +343,23 @@ fun CategoryManageScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = "调整 ›",
-                            fontSize = 13.sp,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.clickable(enabled = !draft.saving) {
-                                onPickDraftColor(baseline?.id, draft.color)
+                        TextButton(
+                            enabled = !draft.saving && conflict == null,
+                            onClick = {
+                                onPickDraftColor(baseline?.id, draft.color, baseline?.updatedAt)
                             },
-                        )
+                        ) { Text("调整颜色") }
                     }
+                    Text(
+                        text = when {
+                            draft.colorSaved -> "颜色已保存，关闭分类编辑也会保留。"
+                            baseline == null -> "当前颜色会随新分类一起保存。"
+                            else -> "调整已有分类颜色时，可在选色页直接保存。"
+                        },
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    )
                     Spacer(modifier = Modifier.height(12.dp))
 
                     // 模板字段增删（字段模板升级 §3.4，2026-11-21）：内置与自定义分类同等开放
@@ -355,15 +373,9 @@ fun CategoryManageScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.weight(1f),
                         )
-                        Text(
-                            text = "＋ 添加字段",
-                            fontSize = 12.5.sp,
-                            color = MaterialTheme.colorScheme.primary,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier
-                                .clickable(enabled = !draft.saving) { showAddFieldDialog = true }
-                                .padding(horizontal = 6.dp, vertical = 4.dp),
-                        )
+                        TextButton(enabled = !draft.saving, onClick = { showAddFieldDialog = true }) {
+                            Text("＋ 添加字段")
+                        }
                     }
                     Spacer(modifier = Modifier.height(4.dp))
                     fields.forEach { def ->
@@ -377,14 +389,11 @@ fun CategoryManageScreen(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
-                            Text(
-                                text = "删除",
-                                fontSize = 12.5.sp,
-                                color = MaterialTheme.colorScheme.error,
-                                modifier = Modifier
-                                    .clickable(enabled = !draft.saving) { pendingDeleteField = def }
-                                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                            )
+                            TextButton(
+                                enabled = !draft.saving,
+                                onClick = { pendingDeleteField = def },
+                                modifier = Modifier.semantics { contentDescription = "删除字段 ${def.label}" },
+                            ) { Text("删除", color = MaterialTheme.colorScheme.error) }
                         }
                         Spacer(modifier = Modifier.height(2.dp))
                     }
@@ -392,7 +401,9 @@ fun CategoryManageScreen(
 
                     val issue = draft.issue
                     if (issue is CategoryEditorIssue.Message) {
-                        Text(text = issue.text, color = MaterialTheme.colorScheme.error)
+                        Text(text = issue.text, color = MaterialTheme.colorScheme.error, modifier = Modifier.semantics {
+                            liveRegion = LiveRegionMode.Polite
+                        })
                     }
                     if (conflict != null) {
                         CategoryConflictNotice(
@@ -407,14 +418,9 @@ fun CategoryManageScreen(
                     // 保存 + 删除（仅编辑已有自定义分类；新建草稿 = 保存占整行，R16）
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         if (baseline != null && !baseline.isBuiltin) {
-                            Box(
-                                modifier = Modifier
-                                    .size(46.dp)
-                                    .background(Color(0x1AB3382E), RoundedCornerShape(14.dp))
-                                    .clickable(enabled = !draft.saving && conflict == null) {
-                                        showDeleteConfirm = true
-                                    },
-                                contentAlignment = Alignment.Center,
+                            IconButton(
+                                enabled = !draft.saving && conflict == null,
+                                onClick = { showDeleteConfirm = true },
                             ) {
                                 Icon(
                                     imageVector = Icons.Filled.Delete,
@@ -425,31 +431,17 @@ fun CategoryManageScreen(
                             Spacer(modifier = Modifier.width(10.dp))
                         }
                         val canSave = !draft.saving && conflict == null && !nameConflict && draft.name.isNotBlank()
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(46.dp)
-                                .background(
-                                    if (canSave) {
-                                        MaterialTheme.colorScheme.primary
-                                    } else {
-                                        MaterialTheme.colorScheme.surfaceVariant
-                                    },
-                                    RoundedCornerShape(14.dp),
-                                )
-                                .clickable(enabled = canSave, onClick = viewModel::saveEditor),
-                            contentAlignment = Alignment.Center,
+                        Button(
+                            enabled = canSave,
+                            onClick = viewModel::saveEditor,
+                            modifier = Modifier.weight(1f),
                         ) {
-                            Text(
-                                text = if (draft.saving) "处理中…" else "保存",
-                                color = if (canSave) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
+                            Text(if (draft.saving) "处理中…" else "保存分类")
                         }
                     }
                     Spacer(modifier = Modifier.navigationBarsPadding())
                 }
+            }
             }
         }
 
@@ -473,7 +465,7 @@ fun CategoryManageScreen(
                 title = { Text(text = "删除字段「${def.label}」？", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
                 text = {
                     Text(
-                        text = "点「保存」后会清理该分类点位里已填的模板字段值。",
+                        text = "此操作会从草稿移除字段。保存分类时可先核对待清理的点位和字段值数量。",
                         fontSize = 13.sp,
                     )
                 },
@@ -484,6 +476,22 @@ fun CategoryManageScreen(
                     }) { Text(text = "删除", color = MaterialTheme.colorScheme.error) }
                 },
                 dismissButton = { TextButton(onClick = { pendingDeleteField = null }) { Text("取消") } },
+            )
+        }
+
+        draft?.deletionImpact?.let { impact ->
+            AlertDialog(
+                onDismissRequest = viewModel::cancelFieldDeletionImpact,
+                title = { Text("保存模板字段删除？") },
+                text = {
+                    Text(if (impact.droppedValueCount > 0) {
+                        "保存后会清理 ${impact.placeCount} 个点位里的 ${impact.droppedValueCount} 个字段值。"
+                    } else {
+                        "保存后会移除所选模板字段，目前没有需要清理的已填值。"
+                    })
+                },
+                confirmButton = { TextButton(onClick = viewModel::confirmFieldDeletionImpact) { Text("确认保存") } },
+                dismissButton = { TextButton(onClick = viewModel::cancelFieldDeletionImpact) { Text("返回草稿") } },
             )
         }
 

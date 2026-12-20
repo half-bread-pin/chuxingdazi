@@ -1,11 +1,14 @@
 package com.visualzyzy.chuxingdazi.ui.place
 
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.visualzyzy.chuxingdazi.data.db.entity.CategoryEntity
 import com.visualzyzy.chuxingdazi.data.db.entity.ListEntity
 import com.visualzyzy.chuxingdazi.data.db.entity.PlaceEntity
+import com.visualzyzy.chuxingdazi.data.model.FieldDef
 import com.visualzyzy.chuxingdazi.data.repo.CategoryRepository
 import com.visualzyzy.chuxingdazi.data.repo.CategoryTemplateException
 import com.visualzyzy.chuxingdazi.data.repo.DuplicatePlaceException
@@ -16,6 +19,8 @@ import com.visualzyzy.chuxingdazi.data.repo.VersionConflictException
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -23,7 +28,36 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
-/** S08 编辑点位。 */
+internal data class PlaceListChange(val listId: String, val add: Boolean)
+
+internal sealed interface PlaceSaveState {
+    data object Editing : PlaceSaveState
+    data object Saving : PlaceSaveState
+    data object Saved : PlaceSaveState
+    data class Failed(val message: String, val nameError: Boolean = false) : PlaceSaveState
+    data class ListsPending(
+        val completed: List<PlaceListChange>,
+        val remaining: List<PlaceListChange>,
+        val readFailed: Boolean = false,
+        val placeMissing: Boolean = false,
+    ) : PlaceSaveState
+}
+
+/** 编辑页与选色、调整位置页之间往返时，草稿与原始版本始终属于同一个点位。 */
+internal class PlaceEditDraft {
+    val base = mutableStateOf<PlaceEntity?>(null)
+    val name = mutableStateOf("")
+    val categoryId = mutableStateOf<String?>(null)
+    val note = mutableStateOf("")
+    val fields = mutableStateMapOf<String, String>()
+    val customDefs = mutableStateOf(listOf<FieldDef>())
+    val selectedLists = mutableStateOf(setOf<String>())
+    val originalLists = mutableStateOf(setOf<String>())
+    val icon = mutableStateOf<String?>(null)
+    val visited = mutableStateOf(false)
+}
+
+/** 编辑点位及其清单归属。 */
 @HiltViewModel
 class EditPlaceViewModel @Inject constructor(
     savedStateHandle: SavedStateHandle,
@@ -32,6 +66,7 @@ class EditPlaceViewModel @Inject constructor(
     private val listRepository: ListRepository,
 ) : ViewModel() {
 
+    internal val draft = PlaceEditDraft()
     val placeId: String = savedStateHandle.get<String>("placeId").orEmpty()
 
     val place: StateFlow<PlaceEntity?> =
@@ -43,7 +78,10 @@ class EditPlaceViewModel @Inject constructor(
     val allLists: StateFlow<List<ListEntity>> =
         listRepository.observeAll().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    /** 保存失败的一次性提示（版本冲突等），屏层收 Toast；不静默失败。 */
+    private val _saveState = MutableStateFlow<PlaceSaveState>(PlaceSaveState.Editing)
+    internal val saveState = _saveState.asStateFlow()
+
+    /** 兼容保存结果的事件订阅；界面直接读持续状态。 */
     private val _writeEvents = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val writeEvents = _writeEvents.asSharedFlow()
 
@@ -74,15 +112,7 @@ class EditPlaceViewModel @Inject constructor(
         null
     }
 
-    /** 保存点位本体 + 同步清单关系（S08：名称留空回退既有名称；模板字段不校验）。
-     *  customSchemaJson：点位自定义字段定义，值已在 fieldValuesJson 里。
-     *  iconKey/visited 随「保存」统一落库；首次勾选已到访记 visited_at=now，取消到访置 null。
-     *
-     *  前置版本取表单基线（[onFormLoaded] 记下的行），不是保存瞬间现读的版本：表单打开期间
-     *  别处改过表单负责的字段时，仓储报冲突，本次不写入；草稿留在表单里，基线保持为装载时的
-     *  版本不随冲突更新，用户再次点保存仍会被版本守卫拒绝，需返回重新进入页面（重新
-     *  [onFormLoaded]）后再修改保存。
-     *  只有坐标、地址等表单之外的字段被改过（S06「调整」坐标）时，保存以当前行的版本写入，不报冲突。 */
+    /** 保存表单，再独立应用本次勾选产生的清单变化。 */
     fun save(
         name: String,
         categoryId: String,
@@ -95,75 +125,128 @@ class EditPlaceViewModel @Inject constructor(
         originalListIds: Set<String>,
         onSaved: () -> Unit,
     ) {
+        val state = _saveState.value
+        if (state != PlaceSaveState.Editing && state !is PlaceSaveState.Failed) return
+        if (!_saveState.compareAndSet(state, PlaceSaveState.Saving)) return
+        val listChanges = (selectedListIds - originalListIds).map { PlaceListChange(it, add = true) } +
+            (originalListIds - selectedListIds).map { PlaceListChange(it, add = false) }
+
         viewModelScope.launch {
-            var saved = false
             try {
                 val current = placeRepository.getById(placeId)
                 if (current == null) {
-                    _writeEvents.tryEmit("点位已被删除")
+                    saveFailed("点位已被删除")
                     return@launch
                 }
-                // 表单没装载过时没有基线，只能以现读的行作基线（界面路径不会走到这里）。
                 val base = formBase ?: current
+                // 调整地址或坐标后仍可保存；表单负责的字段由加载时的版本保护。
                 val expected = if (formOwnedFieldsSame(base, current)) current.updatedAt else base.updatedAt
                 val now = System.currentTimeMillis()
-                try {
-                    placeRepository.updateVersioned(placeId, expected) { entity ->
-                        entity.copy(
-                            name = name.trim().ifBlank { entity.name },
-                            categoryId = categoryId,
-                            note = note?.takeIf { it.isNotBlank() },
-                            fieldValues = fieldValuesJson,
-                            customSchema = customSchemaJson,
-                            iconKey = iconKey?.takeIf { it.isNotBlank() },
-                            visited = visited,
-                            visitedAt = if (visited) entity.visitedAt ?: now else null,
-                        )
-                    }
-                } catch (e: VersionConflictException) {
-                    val latest = placeRepository.getById(placeId)
-                    if (latest == null) {
-                        _writeEvents.tryEmit("点位已被删除")
-                    } else {
-                        // 保留用户草稿不重填；基线保持不动，重复点保存仍会被版本守卫拒绝，
-                        // 需重新装载表单建立新基线后再修改保存。
-                        _writeEvents.tryEmit("点位内容被其他操作修改，本次未保存，请返回后重新进入再修改")
-                    }
-                    return@launch
-                } catch (e: DuplicatePlaceException) {
-                    _writeEvents.tryEmit("已存在同名且同坐标点位，请修改名称或坐标后重试")
-                    return@launch
-                } catch (e: CategoryTemplateException) {
-                    _writeEvents.tryEmit(e.message ?: "模板字段与点位自定义字段冲突，请更换分类")
-                    return@launch
-                } catch (e: IllegalArgumentException) {
-                    _writeEvents.tryEmit("点位已被删除")
-                    return@launch
+                formBase = placeRepository.updateVersioned(placeId, expected) { entity ->
+                    entity.copy(
+                        name = name.trim().ifBlank { entity.name },
+                        categoryId = categoryId,
+                        note = note?.takeIf { it.isNotBlank() },
+                        fieldValues = fieldValuesJson,
+                        customSchema = customSchemaJson,
+                        iconKey = iconKey?.takeIf { it.isNotBlank() },
+                        visited = visited,
+                        visitedAt = if (visited) entity.visitedAt ?: now else null,
+                    )
                 }
-                // 清单关系同步：新增的加、取消的删（place_list）。
-                // 点位本体已落库，关系同步失败时不得回调成功关闭页面，需提示用户返回重进后重试。
+            } catch (cancel: CancellationException) {
+                _saveState.value = state
+                throw cancel
+            } catch (_: VersionConflictException) {
+                val deleted = try {
+                    placeRepository.getById(placeId) == null
+                } catch (cancel: CancellationException) {
+                    _saveState.value = state
+                    throw cancel
+                } catch (_: Exception) {
+                    false
+                }
+                saveFailed(
+                    if (deleted) "点位已被删除"
+                    else "点位内容被其他操作修改，本次未保存，请返回后重新进入再修改",
+                )
+                return@launch
+            } catch (_: DuplicatePlaceException) {
+                saveFailed("已存在同名且同坐标点位，请修改名称或坐标后重试", nameError = true)
+                return@launch
+            } catch (e: CategoryTemplateException) {
+                saveFailed(e.message ?: "模板字段与点位自定义字段冲突，请更换分类")
+                return@launch
+            } catch (_: IllegalArgumentException) {
+                saveFailed("点位已被删除")
+                return@launch
+            } catch (_: Exception) {
+                saveFailed("保存失败，请重试")
+                return@launch
+            }
+
+            syncLists(PlaceSaveState.ListsPending(emptyList(), listChanges), onSaved)
+        }
+    }
+
+    internal fun retryLists(onSaved: () -> Unit) {
+        val pending = _saveState.value as? PlaceSaveState.ListsPending ?: return
+        if (pending.placeMissing || !_saveState.compareAndSet(pending, PlaceSaveState.Saving)) return
+        viewModelScope.launch { syncLists(pending, onSaved) }
+    }
+
+    private fun saveFailed(message: String, nameError: Boolean = false) {
+        _saveState.value = PlaceSaveState.Failed(message, nameError)
+        _writeEvents.tryEmit(message)
+    }
+
+    private suspend fun syncLists(pending: PlaceSaveState.ListsPending, onSaved: () -> Unit) {
+        if (pending.remaining.isEmpty()) {
+            finishSave(onSaved)
+            return
+        }
+        val completed = pending.completed.toMutableList()
+        val remaining = pending.remaining.toMutableList()
+        try {
+            if (placeRepository.getById(placeId) == null) {
+                _saveState.value = pending.copy(placeMissing = true)
+                _writeEvents.tryEmit("点位已被删除，清单归属未同步")
+                return
+            }
+            val currentIds = memberListIds()
+            for (change in pending.remaining) {
                 try {
-                    (selectedListIds - originalListIds).forEach { listId ->
-                        listRepository.addPlace(placeId, listId)
+                    if ((change.listId in currentIds) != change.add) {
+                        if (change.add) listRepository.addPlace(placeId, change.listId)
+                        else listRepository.removePlace(placeId, change.listId)
                     }
-                    (originalListIds - selectedListIds).forEach { listId ->
-                        listRepository.removePlace(placeId, listId)
-                    }
+                    completed.add(change)
+                    remaining.remove(change)
                 } catch (cancel: CancellationException) {
                     throw cancel
-                } catch (e: Exception) {
-                    _writeEvents.tryEmit("点位已保存，但清单归属未同步，请返回后重新进入再修改")
-                    return@launch
+                } catch (_: Exception) {
+                    // 保留此清单的改动待重查，继续处理其余清单。
                 }
-                saved = true
-            } catch (cancel: CancellationException) {
-                throw cancel
-            } catch (e: Exception) {
-                // 读取或写入的未预期失败：同样发出一次性提示，让屏层复位可提交状态。
-                _writeEvents.tryEmit("保存失败，请重试")
             }
-            if (saved) onSaved()
+        } catch (cancel: CancellationException) {
+            _saveState.value = PlaceSaveState.ListsPending(completed, remaining)
+            throw cancel
+        } catch (_: Exception) {
+            _saveState.value = PlaceSaveState.ListsPending(completed, remaining, readFailed = true)
+            _writeEvents.tryEmit("点位已保存，但清单归属未同步，请重试")
+            return
         }
+        if (remaining.isEmpty()) {
+            finishSave(onSaved)
+        } else {
+            _saveState.value = PlaceSaveState.ListsPending(completed, remaining)
+            _writeEvents.tryEmit("点位已保存，但清单归属未同步，请重试")
+        }
+    }
+
+    private fun finishSave(onSaved: () -> Unit) {
+        _saveState.value = PlaceSaveState.Saved
+        onSaved()
     }
 
     /**

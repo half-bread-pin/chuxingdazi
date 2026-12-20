@@ -2,7 +2,8 @@ package com.visualzyzy.chuxingdazi.ui.common
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -10,7 +11,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -18,40 +18,48 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.time.LocalDate
 import java.time.YearMonth
 
-/**
- * P81（2026-11-05）：自绘日期选择对话框（替代 M3 DatePickerDialog）。
- * 星期行「一二三四五六日」（周一开头）、月份切换、今天描边、选中实心。
- * 不依赖 M3 内部 weekday 渲染，中文下不再出现「星星星星星」。
- *
- * 第十六轮（2026-11-14）：从 NewTripScreen 提升为公共组件——S14「选定这几天」
- * 与 S24 共用同一套日期选择器。
- */
+internal fun fullDateText(date: LocalDate): String =
+    "${date.year}年${date.monthValue}月${date.dayOfMonth}日"
+
+/** 中文日历以周一开头，日期节点带完整年月日和选中状态。 */
 @Composable
 fun SimpleDatePickerDialog(
     title: String = "选择日期",
     initialMonth: YearMonth? = null,
     initialSelected: LocalDate? = null,
+    earliestDate: LocalDate? = null,
     onDismiss: () -> Unit,
     onConfirm: (LocalDate) -> Unit,
 ) {
-    var month by remember { mutableStateOf(initialMonth ?: YearMonth.now()) }
-    var selected by remember { mutableStateOf(initialSelected) }
+    var month by rememberSaveable {
+        mutableStateOf(initialMonth ?: initialSelected?.let(YearMonth::from) ?: YearMonth.now())
+    }
+    var selected by rememberSaveable { mutableStateOf(initialSelected) }
     val today = LocalDate.now()
 
     androidx.compose.material3.AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold) },
+        title = {
+            Text(title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.semantics { heading() })
+        },
         text = {
             Column {
                 // 月份切换行
@@ -60,27 +68,13 @@ fun SimpleDatePickerDialog(
                         text = "${month.year}年${month.monthValue}月",
                         fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(1f).semantics {
+                            heading()
+                            liveRegion = LiveRegionMode.Polite
+                        },
                     )
-                    Text(
-                        text = "‹",
-                        fontSize = 20.sp,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .clickable { month = month.minusMonths(1) }
-                            .padding(horizontal = 10.dp),
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "›",
-                        fontSize = 20.sp,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .clickable { month = month.plusMonths(1) }
-                            .padding(horizontal = 10.dp),
-                    )
+                    TextButton(onClick = { month = month.minusMonths(1) }) { Text("上个月") }
+                    TextButton(onClick = { month = month.plusMonths(1) }) { Text("下个月") }
                 }
                 Spacer(modifier = Modifier.height(10.dp))
                 // 星期行（周一开头）
@@ -103,7 +97,8 @@ fun SimpleDatePickerDialog(
                 val cells: List<LocalDate?> =
                     List(leading) { null } + days +
                         List((7 - (leading + days.size) % 7) % 7) { null }
-                cells.chunked(7).forEach { week ->
+                Column(modifier = Modifier.selectableGroup()) {
+                    cells.chunked(7).forEach { week ->
                     Row(modifier = Modifier.fillMaxWidth()) {
                         week.forEach { day ->
                             androidx.compose.foundation.layout.Box(
@@ -113,6 +108,7 @@ fun SimpleDatePickerDialog(
                                 if (day != null) {
                                     val isSelected = day == selected
                                     val isToday = day == today
+                                    val enabled = earliestDate == null || !day.isBefore(earliestDate)
                                     androidx.compose.foundation.layout.Box(
                                         modifier = Modifier
                                             .size(34.dp)
@@ -127,7 +123,15 @@ fun SimpleDatePickerDialog(
                                                     else -> Modifier
                                                 },
                                             )
-                                            .clickable { selected = day },
+                                            .semantics {
+                                                contentDescription = fullDateText(day) + if (isToday) "，今天" else ""
+                                            }
+                                            .selectable(
+                                                selected = isSelected,
+                                                enabled = enabled,
+                                                role = Role.RadioButton,
+                                                onClick = { selected = day },
+                                            ),
                                         contentAlignment = Alignment.Center,
                                     ) {
                                         Text(
@@ -135,9 +139,12 @@ fun SimpleDatePickerDialog(
                                             fontSize = 12.5.sp,
                                             color = if (isSelected) {
                                                 androidx.compose.ui.graphics.Color.White
+                                            } else if (!enabled) {
+                                                MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
                                             } else {
                                                 MaterialTheme.colorScheme.onSurface
                                             },
+                                            modifier = Modifier.clearAndSetSemantics { },
                                         )
                                     }
                                 } else {
@@ -147,12 +154,13 @@ fun SimpleDatePickerDialog(
                         }
                     }
                     Spacer(modifier = Modifier.height(2.dp))
+                    }
                 }
             }
         },
         confirmButton = {
             TextButton(
-                enabled = selected != null,
+                enabled = selected?.let { earliestDate == null || !it.isBefore(earliestDate) } == true,
                 onClick = { selected?.let(onConfirm) },
             ) { Text("确定") }
         },
@@ -162,18 +170,14 @@ fun SimpleDatePickerDialog(
     )
 }
 
-/**
- * 「选定这几天」（第十六轮 2026-11-14）：未定日期行程在 S14 的唯一日期入口。
- * 两步选完（先开始后结束），确认 = 写 trip.start_date/end_date；开始 > 结束时自动对调。
- */
+/** 依次选择起止日期，选择顺序反向时按实际日期先后排列。 */
 @Composable
 fun TripDateRangeDialog(
     onDismiss: () -> Unit,
     onConfirm: (start: LocalDate, end: LocalDate) -> Unit,
 ) {
-    var picking by remember { mutableStateOf(0) } // 0=选开始 1=选结束
-    var start by remember { mutableStateOf<LocalDate?>(null) }
-    var end by remember { mutableStateOf<LocalDate?>(null) }
+    var picking by rememberSaveable { mutableStateOf(0) } // 0=选开始 1=选结束
+    var start by rememberSaveable { mutableStateOf<LocalDate?>(null) }
     when (picking) {
         0 -> SimpleDatePickerDialog(
             title = "选定这几天 · 开始日期",
@@ -185,9 +189,8 @@ fun TripDateRangeDialog(
             },
         )
         else -> SimpleDatePickerDialog(
-            title = "选定这几天 · 结束日期（已选开始 ${start?.let { com.visualzyzy.chuxingdazi.ui.trip.TripTime.dateText(it) } ?: ""}）",
-            initialMonth = end?.let { YearMonth.from(it) } ?: start?.let { YearMonth.from(it) },
-            initialSelected = end,
+            title = "选定这几天 · 结束日期（已选开始 ${start?.let(::fullDateText).orEmpty()}）",
+            initialMonth = start?.let(YearMonth::from),
             onDismiss = onDismiss,
             onConfirm = {
                 val s = start ?: return@SimpleDatePickerDialog
@@ -195,7 +198,6 @@ fun TripDateRangeDialog(
                 if (!e.isBefore(s)) {
                     onConfirm(s, e)
                 } else {
-                    // 结束早于开始：对调（与 S15「−1 天贴齐」同一宽容语义）
                     onConfirm(e, s)
                 }
             },

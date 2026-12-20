@@ -1,7 +1,7 @@
 package com.visualzyzy.chuxingdazi.ui.filter
 
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.animateFloatAsState
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -15,7 +15,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.FlowRow
@@ -26,18 +26,21 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -51,14 +54,20 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.visualzyzy.chuxingdazi.data.db.entity.PlaceEntity
 import com.visualzyzy.chuxingdazi.data.prefs.FilterState
-import com.visualzyzy.chuxingdazi.data.repo.CategoryRepository
 import com.visualzyzy.chuxingdazi.ui.theme.Primary
 import kotlinx.coroutines.launch
 import kotlin.math.abs
@@ -73,12 +82,24 @@ object FilterPanelSnap {
     const val HALF = 0.46f
     const val TALL = 0.72f
     const val FULL = 1f
+    const val FULL_THRESHOLD = 0.92f
 
     /** 松手吸附规则：向上拖过 92% 吸全屏；其余取最近档位。 */
     fun snapTarget(fraction: Float): Float = when {
-        fraction >= 0.92f -> FULL
+        fraction >= FULL_THRESHOLD -> FULL
         else -> listOf(COLLAPSED, HALF, TALL).minByOrNull { abs(it - fraction) } ?: HALF
     }
+}
+
+@Composable
+internal fun FilterMapInputShield() {
+    Box(Modifier.fillMaxSize().pointerInput(Unit) {
+        awaitPointerEventScope {
+            while (true) {
+                awaitPointerEvent().changes.forEach { it.consume() }
+            }
+        }
+    })
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -108,12 +129,14 @@ fun FilterPanel(
     onRegionChange: (province: String?, city: String?) -> Unit = { _, _ -> },
     lists: List<com.visualzyzy.chuxingdazi.data.db.entity.ListEntity> = emptyList(),
     onListFilterChange: (enabled: Boolean, listIds: Set<String>) -> Unit = { _, _ -> },
+    listMembership: ListFilterMembership = ListFilterMembership.Inactive,
+    onRetryListMembership: () -> Unit = {},
 ) {
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
     val fullPx = containerHeightPx.toFloat()
     val halfPx = fullPx * FilterPanelSnap.HALF
-    val tallPx = fullPx * FilterPanelSnap.TALL
+    BackHandler(onBack = onClose)
 
     // 拖拽中的实时值 + 松手后的吸附动画
     val heightAnim = remember { androidx.compose.animation.core.Animatable(halfPx) }
@@ -121,7 +144,7 @@ fun FilterPanel(
     val heightPx by heightAnim.asState()
     val heightDp = with(density) { heightPx.toDp() }
     val fraction = if (fullPx > 0) heightPx / fullPx else 0f
-    val isFullScreen = fraction >= 0.92f
+    val isFullScreen = fraction >= FilterPanelSnap.FULL_THRESHOLD
 
     // 挂载/容器变化时回到半屏档
     LaunchedEffect(containerHeightPx) {
@@ -154,6 +177,7 @@ fun FilterPanel(
         shadowElevation = 8.dp,
         modifier = Modifier
             .fillMaxWidth()
+            .semantics { paneTitle = "标记筛选" }
             .height(heightDp),
     ) {
         Column(
@@ -167,13 +191,10 @@ fun FilterPanel(
                     },
                 ),
         ) {
-            // 拖拽条（全屏态 34dp 且位于状态栏下方；其余 22dp）
+            // 拖拽条与标题旁的展开按钮共用面板高度。
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .then(
-                        if (isFullScreen) Modifier.statusBarsPadding() else Modifier,
-                    )
                     .height(if (isFullScreen) 34.dp else 22.dp)
                     .draggable(
                         orientation = Orientation.Vertical,
@@ -212,34 +233,38 @@ fun FilterPanel(
                         Text(
                             // R5（第七轮 2026-11-06）：「显示点位」→「标记筛选」
                             text = "标记筛选",
+                            modifier = Modifier.semantics { heading() },
                             fontSize = if (isFullScreen) 20.sp else 17.sp,
                             fontWeight = FontWeight(650),
                         )
-                        Text(
-                            text = if (isFullScreen) {
-                                "${visiblePlaces.size} 个标记符合筛选条件 · 向下拖可回到地图"
-                            } else {
-                                "拖动顶部横条可调整面板高度"
-                            },
-                            fontSize = 11.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                        if (listMembership.hasResults) {
+                            Text(
+                                text = "${visiblePlaces.size} 个标记符合筛选条件",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
-                    Box(
-                        modifier = Modifier
-                            .size(30.dp)
-                            .clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.surfaceVariant)
-                            .clickable(onClick = onClose),
-                        contentAlignment = Alignment.Center,
-                    ) {
+                    TextButton(
+                        enabled = fullPx > 0 && !dragging,
+                        onClick = {
+                            val target = if (isFullScreen) halfPx else fullPx
+                            scope.launch { heightAnim.animateTo(target, tween(220, easing = FastOutSlowInEasing)) }
+                        },
+                    ) { Text(if (isFullScreen) "收起" else "展开至全屏") }
+                    IconButton(onClick = onClose) {
                         Icon(
                             imageVector = Icons.Filled.Close,
-                            contentDescription = "关闭",
+                            contentDescription = "关闭筛选",
                             modifier = Modifier.size(18.dp),
                         )
                     }
                 }
+                ListFilterFeedback(
+                    membership = listMembership,
+                    onRetry = onRetryListMembership,
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                )
                 Spacer(modifier = Modifier.height(6.dp))
 
                 Column(
@@ -318,8 +343,10 @@ fun FilterPanel(
                                         Modifier
                                     },
                                 )
-                                .clickable(enabled = displayEnabled) { onStyleChange(styleValue) }
-                                .padding(vertical = 9.dp),
+                                .selectable(selected, enabled = displayEnabled, role = Role.RadioButton) {
+                                    onStyleChange(styleValue)
+                                }
+                                .padding(vertical = 15.dp),
                         )
                     }
                 }
@@ -367,7 +394,8 @@ fun FilterPanel(
                                     MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
                                 },
                             )
-                            .clickable(enabled = displayEnabled) {
+                            .semantics { contentDescription = "重叠点位聚合，$clusterText" }
+                            .clickable(enabled = displayEnabled, role = Role.Button) {
                                 onClusterModeChange(
                                     when (filter.clusterMode) {
                                         FilterState.CLUSTER_AUTO -> FilterState.CLUSTER_ON
@@ -376,7 +404,7 @@ fun FilterPanel(
                                     },
                                 )
                             }
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                            .padding(horizontal = 12.dp, vertical = 15.dp),
                     )
                 }
                 // 开关行：只看未到访（§6 S04 内容 4）
@@ -404,6 +432,16 @@ fun FilterPanel(
                     var sizeDuringDrag by remember(filter.markerSizePercent) {
                         mutableFloatStateOf(filter.markerSizePercent.toFloat())
                     }
+                    fun stepSize(delta: Int) {
+                        val target = (sizeDuringDrag.roundToInt() + delta).coerceIn(30, 100)
+                        sizeDuringDrag = target.toFloat()
+                        onMarkerSizeChange(target)
+                    }
+                    IconButton(
+                        enabled = displayEnabled && sizeDuringDrag.roundToInt() > 30,
+                        onClick = { stepSize(-1) },
+                        modifier = Modifier.semantics { contentDescription = "减小标记" },
+                    ) { Text("−", fontSize = 20.sp) }
                     Slider(
                         value = sizeDuringDrag,
                         onValueChange = { sizeDuringDrag = it },
@@ -418,8 +456,16 @@ fun FilterPanel(
                         ),
                         modifier = Modifier
                             .weight(1f)
-                            .padding(horizontal = 10.dp),
+                            .semantics {
+                                contentDescription = "标记大小"
+                                stateDescription = "${sizeDuringDrag.roundToInt()}%"
+                            },
                     )
+                    IconButton(
+                        enabled = displayEnabled && sizeDuringDrag.roundToInt() < 100,
+                        onClick = { stepSize(1) },
+                        modifier = Modifier.semantics { contentDescription = "增大标记" },
+                    ) { Text("＋", fontSize = 20.sp) }
                     Text(
                         text = "${sizeDuringDrag.roundToInt()}%",
                         fontSize = 12.sp,
@@ -438,13 +484,16 @@ fun FilterPanel(
                         text = "全选",
                         fontSize = 12.sp,
                         color = if (displayEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
-                        modifier = Modifier.clickable(enabled = displayEnabled) { onClearHidden() }.padding(4.dp),
+                        modifier = Modifier.clickable(enabled = displayEnabled, role = Role.Button) { onClearHidden() }
+                            .padding(horizontal = 12.dp, vertical = 16.dp),
                     )
                     Text(
                         text = "清空",
                         fontSize = 12.sp,
                         color = if (displayEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
-                        modifier = Modifier.clickable(enabled = displayEnabled) { onHideAll(categoryInfo.keys.toList()) }.padding(4.dp),
+                        modifier = Modifier.semantics { contentDescription = "清空分类选择，隐藏全部分类" }
+                            .clickable(enabled = displayEnabled, role = Role.Button) { onHideAll(categoryInfo.keys.toList()) }
+                            .padding(horizontal = 12.dp, vertical = 16.dp),
                     )
                 }
                 Spacer(modifier = Modifier.height(6.dp))
@@ -486,8 +535,10 @@ fun FilterPanel(
                                         Modifier
                                     },
                                 )
-                                .clickable(enabled = displayEnabled) { onToggleCategoryHidden(categoryId) }
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                                .toggleable(!hidden, enabled = displayEnabled, role = Role.Checkbox) {
+                                    onToggleCategoryHidden(categoryId)
+                                }
+                                .padding(horizontal = 12.dp, vertical = 15.dp),
                         )
                     }
                 }
@@ -499,14 +550,6 @@ fun FilterPanel(
                 Spacer(modifier = Modifier.height(8.dp))
                 Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text(text = "按照地区筛选", fontSize = 14.sp, fontWeight = FontWeight(650), modifier = Modifier.weight(1f))
-                    if (filter.regionProvince != null) {
-                        Text(
-                            text = "全国",
-                            fontSize = 12.sp,
-                            color = if (displayEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
-                            modifier = Modifier.clickable(enabled = displayEnabled) { onRegionChange(null, null) }.padding(4.dp),
-                        )
-                    }
                 }
                 Spacer(modifier = Modifier.height(6.dp))
                 FlowRow(
@@ -591,6 +634,7 @@ fun FilterPanel(
                         RegionChip(
                             text = "全部",
                             selected = filter.listIds.isEmpty(),
+                            multiple = true,
                             enabled = displayEnabled,
                             onClick = { onListFilterChange(true, emptySet()) },
                         )
@@ -598,6 +642,7 @@ fun FilterPanel(
                             RegionChip(
                                 text = list.name,
                                 selected = list.id in filter.listIds,
+                                multiple = true,
                                 enabled = displayEnabled,
                                 onClick = {
                                     // toggle 语义：已选中则移除，未选中则加入
@@ -623,7 +668,7 @@ fun FilterPanel(
                 Spacer(modifier = Modifier.height(4.dp))
 
                 // 全屏态追加「当前显示」点位列表（§6 S04 全屏布局）
-                if (isFullScreen) {
+                if (isFullScreen && listMembership.hasResults) {
                     Spacer(modifier = Modifier.height(8.dp))
                     androidx.compose.material3.HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     Spacer(modifier = Modifier.height(8.dp))
@@ -646,7 +691,8 @@ fun FilterPanel(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable { onPlaceClick(place) }
+                                .heightIn(min = 48.dp)
+                                .clickable(onClickLabel = "查看点位详情") { onPlaceClick(place) }
                                 .padding(vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -656,7 +702,8 @@ fun FilterPanel(
                                     .background(
                                         parseCategoryColorSafe(categoryColors[place.categoryId]),
                                         RoundedCornerShape(9.dp),
-                                    ),
+                                    )
+                                    .semantics { contentDescription = categoryNames[place.categoryId] ?: "未分类" },
                             )
                             Spacer(modifier = Modifier.width(10.dp))
                             Column(modifier = Modifier.weight(1f)) {
@@ -691,12 +738,14 @@ fun FilterPanel(
 private fun SwitchRow(
     label: String,
     checked: Boolean,
-    onCheckedChange: ((Boolean) -> Unit)?,
+    onCheckedChange: (Boolean) -> Unit,
     enabled: Boolean = true,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .toggleable(checked, enabled, Role.Switch, onCheckedChange)
             .padding(vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -713,7 +762,7 @@ private fun SwitchRow(
         // P49（2026-11-03）问题3：开关整体缩小一号（视觉 0.8 倍；布局占位与点击热区不变，易点不误触）
         Switch(
             checked = checked,
-            onCheckedChange = onCheckedChange,
+            onCheckedChange = null,
             enabled = enabled,
             colors = SwitchDefaults.colors(
                 checkedTrackColor = Primary,
@@ -741,6 +790,7 @@ private fun RegionChip(
     text: String,
     selected: Boolean,
     enabled: Boolean,
+    multiple: Boolean = false,
     onClick: () -> Unit,
 ) {
     Text(
@@ -772,7 +822,10 @@ private fun RegionChip(
                     Modifier
                 },
             )
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+            .then(
+                if (multiple) Modifier.toggleable(selected, enabled, Role.Checkbox) { onClick() }
+                else Modifier.selectable(selected, enabled, Role.RadioButton, onClick),
+            )
+            .padding(horizontal = 12.dp, vertical = 15.dp),
     )
 }

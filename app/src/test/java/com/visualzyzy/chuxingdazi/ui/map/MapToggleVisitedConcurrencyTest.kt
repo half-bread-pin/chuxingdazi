@@ -85,7 +85,7 @@ class MapToggleVisitedConcurrencyTest {
         db.placeDao().insert(TestDb.place("p1", "西湖"))
         val slow = SlowUpdatePlaceRepository(places)
         val vm = viewModel(slow)
-        val events = CopyOnWriteArrayList<String>()
+        val events = CopyOnWriteArrayList<VisitedWriteFailure>()
         val collector = CoroutineScope(Dispatchers.Unconfined).launch {
             vm.writeEvents.collect { events += it }
         }

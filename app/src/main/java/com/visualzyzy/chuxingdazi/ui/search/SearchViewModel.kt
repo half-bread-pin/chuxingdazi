@@ -13,14 +13,18 @@ import com.visualzyzy.chuxingdazi.data.db.entity.PlaceEntity
 import com.visualzyzy.chuxingdazi.data.prefs.Prefs
 import com.visualzyzy.chuxingdazi.data.repo.CategoryRepository
 import com.visualzyzy.chuxingdazi.data.repo.CategoryTemplateException
+import com.visualzyzy.chuxingdazi.data.repo.DuplicatePlaceException
 import com.visualzyzy.chuxingdazi.data.repo.ListRepository
 import com.visualzyzy.chuxingdazi.data.repo.NameConflictException
 import com.visualzyzy.chuxingdazi.data.repo.PlaceRepository
+import com.visualzyzy.chuxingdazi.ui.filter.observeListFilterMembership
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
-import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import javax.inject.Inject
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -28,15 +32,14 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
-/** S05 结果行：联想条目 + 查重结论（§14.1 #34：poi_uid 命中 或 同名<5m → 已在库硬拦）。 */
 data class SearchResultRow(
     val item: SuggestionItem,
     val inLibrary: Boolean,
-    /** 第十六轮软提示：坐标 <5m 内已有名称不同的点位（行内提示）。 */
     val nearMiss: Boolean = false,
+    val sameNameInResults: Boolean = false,
 ) {
-    /** 第十六轮：无坐标的行是搜索联想词（如「附近的烤鸭店」），不可入库、不可打开详情。 */
     val hasCoords: Boolean get() = item.lat != null && item.lng != null
 }
 
@@ -50,6 +53,8 @@ class SearchViewModel @Inject constructor(
 ) : ViewModel() {
 
     private val searcher = SuggestionSearcher(appContext)
+    internal var requestSuggestions: (String, String?, (List<SuggestionItem>?) -> Unit) -> (() -> Unit) =
+        searcher::search
 
     val categories: StateFlow<List<CategoryEntity>> =
         categoryRepository.observeAll().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -57,13 +62,8 @@ class SearchViewModel @Inject constructor(
     val allLists: StateFlow<List<ListEntity>> =
         listRepository.observeAll().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    /** 第十三轮：S04「按清单筛选」——所选清单的点位 id 集（S05b 面板消费）。 */
-    suspend fun placeIdsInList(listId: String): Set<String> =
-        listRepository.observePlaceIdsInList(listId).first()
-
-    /** 2026-11-24 多选：所选清单点位 id 并集（S05b 页内筛选副本消费）。 */
-    suspend fun placeIdsInLists(listIds: Set<String>): Set<String> =
-        listRepository.placeIdsInLists(listIds)
+    internal fun observeListMembership(listIds: Set<String>) =
+        observeListFilterMembership(listIds, listRepository::observePlaceIdsInList)
 
     // 第六轮（2026-11-06）：S05b 详情页地图也要显示已有点位标记（按 S04 筛选设置，与主界面同一份数据）
     val places: StateFlow<List<PlaceEntity>> =
@@ -100,154 +100,259 @@ class SearchViewModel @Inject constructor(
     // 2026-11-19：多选/批量添加已按用户定调移除（勾选集合/批量入库随之删除）
 
     private var searchJob: Job? = null
+    private var historyJob: Job? = null
+    private var cityChosen = false
+    private val _pointSave = MutableStateFlow<Pair<String, SearchPointSave>?>(null)
+    internal val pointSave = _pointSave.asStateFlow()
 
     init {
         viewModelScope.launch {
-            _city.value = Prefs.lastCity(appContext).first()
+            val stored = Prefs.lastCity(appContext).first()
+            if (!cityChosen) applyCity(stored)
         }
     }
 
-    /** 输入 ≥1 字符后 300ms 防抖触发联想（§7.2）；同时记录最近搜索与城市。 */
     fun onQueryChange(value: String) {
         query = value
-        searchJob?.cancel()
-        if (value.trim().isBlank()) {
-            _rows.value = null
-            _searching.value = false
-            _requestRejected.value = false
-            return
-        }
-        _searching.value = true
-        searchJob = viewModelScope.launch {
-            kotlinx.coroutines.delay(300)
-            val keyword = value.trim()
-            Prefs.addRecentSearch(appContext, keyword)
-            val usedCity = _city.value
-            searcher.search(
-                keyword,
-                usedCity,
-            ) { items ->
-                if (items == null) {
-                    _requestRejected.value = true // 请求被拒：S05 显示重试按钮
-                } else {
-                    viewModelScope.launch {
-                        _rows.value = items.map { item ->
-                            val inLibrary = isInLibrary(item)
-                            val nearMiss = !inLibrary &&
-                                item.lat != null && item.lng != null &&
-                                placeRepository.findVeryClosePlace(item.lat, item.lng) != null
-                            SearchResultRow(item, inLibrary, nearMiss)
-                        }
-                        _requestRejected.value = false
-                    }
-                }
-                _searching.value = false
+        historyJob?.cancel()
+        val keyword = value.trim()
+        if (keyword.isNotEmpty()) {
+            historyJob = viewModelScope.launch {
+                delay(300)
+                Prefs.addRecentSearch(appContext, keyword)
             }
+        }
+        search(keyword)
+    }
+
+    private fun search(keyword: String) {
+        searchJob?.cancel()
+        _rows.value = null
+        _requestRejected.value = false
+        _searching.value = keyword.isNotEmpty()
+        if (keyword.isEmpty()) return
+        val requestedCity = _city.value
+        searchJob = viewModelScope.launch {
+            delay(300)
+            val result = try {
+                val items = withTimeoutOrNull(30_000) {
+                    awaitSearchResults { callback -> requestSuggestions(keyword, requestedCity, callback) }
+                }
+                val sameName = items.orEmpty().filter { it.lat != null && it.lng != null }
+                    .groupBy { it.name.trim() }.filterValues { matches ->
+                        matches.distinctBy { it.uid ?: Triple(it.lat, it.lng, it.address) }.size > 1
+                    }.keys
+                items?.map { item ->
+                    val existing = findExisting(item)
+                    val lat = item.lat
+                    val lng = item.lng
+                    val near = existing == null && lat != null && lng != null &&
+                        placeRepository.findVeryClosePlace(lat, lng) != null
+                    SearchResultRow(item, existing != null, near, item.name.trim() in sameName)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+            ensureActive()
+            _rows.value = result
+            _requestRejected.value = result == null
+            _searching.value = false
         }
     }
 
-    fun retry() = onQueryChange(query)
+    fun retry() = search(query.trim())
 
     /** P67（2026-11-04）第四轮：清空全部最近搜索（搜索页小垃圾桶「确认」）。 */
     fun clearRecentSearches() {
         viewModelScope.launch { Prefs.clearRecentSearches(appContext) }
     }
 
-    /** P67（2026-11-04）第四轮：详情页 X 键回搜索落地页时清空输入与结果状态。 */
-    fun clearQuery() {
-        query = ""
-        _rows.value = null
-        _searching.value = false
-        _requestRejected.value = false
-    }
+    fun clearQuery() = onQueryChange("")
 
-    /**
-     * P67（2026-11-04）第四轮：详情页「为该位置添加标记」单条入库（逻辑同 batchAdd 单行版）。
-     * 第六轮（2026-11-06）：支持自定义名称与备注（添加浮层新增的文本框；留空回退 POI 名）。
-     * @return onDone(actualAdded, coords) —— added=0 表示重复点位
-     */
-    fun addSingle(
+    internal fun addSingle(
+        draftId: String,
         item: SuggestionItem,
         categoryId: String,
         listIds: Set<String>,
         customName: String = "",
         note: String = "",
-        // 第十一轮（2026-11-11）：S05b 添加卡片与 S06 同构——支持自定义图标 + 分类模板字段
         iconKey: String? = null,
         fieldValuesJson: String = "{}",
-        customSchemaJson: String = "[]", // 字段模板升级 §3.1：点位自定义字段定义随添加落库
-        onFieldConflict: (String) -> Unit,
-        onDone: (added: Int, coords: DoubleArray) -> Unit,
+        customSchemaJson: String = "[]",
+        confirmedSimilarIds: Set<String> = emptySet(),
     ) {
-        viewModelScope.launch {
-            val lat = item.lat
-            val lng = item.lng
-            if (lat == null || lng == null) {
-                onDone(0, DoubleArray(0))
-                return@launch
+        val lat = item.lat ?: return
+        val lng = item.lng ?: return
+        val now = System.currentTimeMillis()
+        val place = PlaceEntity(
+            id = draftId,
+            name = effectivePlaceName(customName, item.name),
+            address = item.address ?: listOfNotNull(item.city, item.district).joinToString("").ifBlank { null },
+            lat = lat,
+            lng = lng,
+            categoryId = categoryId,
+            iconKey = iconKey?.takeIf { it.isNotBlank() },
+            color = null,
+            note = note.trim().takeIf { it.isNotBlank() },
+            fieldValues = fieldValuesJson,
+            customSchema = customSchemaJson,
+            source = PlaceEntity.SOURCE_SEARCH,
+            poiUid = item.uid?.takeIf { it.isNotBlank() },
+            province = item.province?.takeIf { it.isNotBlank() },
+            city = item.city?.takeIf { it.isNotBlank() },
+            visited = false,
+            createdAt = now,
+            updatedAt = now,
+        )
+        savePoint(draftId) {
+            // 草稿标识跨重试复用，写入点位后只继续补清单关系。
+            val saved = placeRepository.getById(draftId) ?: run {
+                val lookup = lookupPlace(item, place.name)
+                lookup.existing?.let { existing ->
+                    return@savePoint SearchPointSave.Existing(
+                        place = existing,
+                        checkedName = place.name,
+                        reason = lookup.reason ?: DuplicateReason.OriginalName,
+                    )
+                }
+                if (lookup.similar.any { it.id !in confirmedSimilarIds }) {
+                    return@savePoint SearchPointSave.ConfirmSimilar(lookup.similar)
+                }
+                val created = try {
+                    placeRepository.add(place)
+                } catch (e: DuplicatePlaceException) {
+                    val existing = findExisting(item, place.name)
+                    if (existing != null) {
+                        return@savePoint SearchPointSave.Existing(
+                            place = existing.place,
+                            checkedName = place.name,
+                            reason = existing.reason,
+                        )
+                    }
+                    throw e
+                }
+                viewModelScope.launch {
+                    try {
+                        regionHealer.markDirty()
+                        regionHealer.kick()
+                        if (created.province.isNullOrBlank()) regionHealer.healPlacesNow(listOf(created))
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        // 地区补全独立于点位和清单保存。
+                    }
+                }
+                created
             }
-            val now = System.currentTimeMillis()
-            val place = PlaceEntity(
-                id = UUID.randomUUID().toString(),
-                name = customName.trim().ifBlank { item.name.ifBlank { "未命名地点" } },
-                address = item.address ?: listOfNotNull(item.district, item.city).joinToString("").ifBlank { null },
-                lat = lat,
-                lng = lng,
-                categoryId = categoryId,
-                iconKey = iconKey?.takeIf { it.isNotBlank() },
-                color = null,
-                note = note.trim().takeIf { it.isNotBlank() },
-                fieldValues = fieldValuesJson,
-                customSchema = customSchemaJson,
-                source = PlaceEntity.SOURCE_SEARCH,
-                poiUid = item.uid?.takeIf { it.isNotBlank() },
-                // 第八轮：S05b 点击点位入库带逆地理省份（联想结果没有 → null，由 RegionHealer 补齐）
-                province = item.province?.takeIf { it.isNotBlank() },
-                city = item.city?.takeIf { it.isNotBlank() }, // city 是百度 SDK 返回的，直接落库
-                visited = false,
-                createdAt = now,
-                updatedAt = now,
-            )
-            var added = 0
-            val coords = DoubleArray(2)
-            try {
-                placeRepository.add(place)
-                regionHealer.markDirty() // 第八轮：有新点位 → healthy 标志置 false（下一轮扫描复核）
-                regionHealer.kick()
-                listIds.forEach { listId -> listRepository.addPlace(place.id, listId) }
-                coords[0] = lat
-                coords[1] = lng
-                added = 1
-            } catch (e: com.visualzyzy.chuxingdazi.data.repo.DuplicatePlaceException) {
-                added = 0
-            } catch (e: CategoryTemplateException) {
-                onFieldConflict(e.message ?: "模板字段与点位自定义字段冲突，请更换分类")
-                return@launch
-            }
-            // 第十六轮：联想结果一般不带省 → 当场逆地理补齐（地区筛选立即可命中）；
-            // 并行执行不拖慢返回地图
-            if (added > 0 && place.province.isNullOrBlank()) {
-                launch { regionHealer.healPlacesNow(listOf(place)) }
-            }
-            onDone(added, coords)
+            finishMemberships(saved, listIds)
         }
     }
 
-    /** 查重（§14.1 #34：poi_uid 命中 或 同名<5m → 已在库）。S05b 详情页也用（P67）。 */
-    suspend fun isInLibrary(item: SuggestionItem): Boolean {
-        if (!item.uid.isNullOrBlank()) {
-            if (placeRepository.findByPoiUid(item.uid) != null) return true
+    internal fun retryMemberships(draftId: String, saved: SearchPointSave.Saved) {
+        if (_pointSave.value != (draftId to saved) || saved.complete) return
+        val pending = saved.memberships.filterValues { it != ListMembership.SAVED }.keys
+        savePoint(draftId) {
+            val place = placeRepository.getById(saved.place.id)
+                ?: return@savePoint SearchPointSave.Failed("点位已被移除，请重新核对后再操作")
+            // 已完成的清单由后续编辑接管，重试不能恢复后来移出的成员。
+            val retried = finishMemberships(place, pending)
+            retried.copy(memberships = saved.memberships + retried.memberships)
         }
-        val lat = item.lat ?: return false
-        val lng = item.lng ?: return false
-        return placeRepository.findNearbyDuplicate(item.name, lat, lng) != null
+    }
+
+    internal fun dismissSaveMessage(draftId: String) {
+        val current = _pointSave.value ?: return
+        if (current.first == draftId && current.second is SearchPointSave.ConfirmSimilar) {
+            _pointSave.value = null
+        }
+    }
+
+    private fun savePoint(draftId: String, write: suspend () -> SearchPointSave) {
+        if (_pointSave.value?.second == SearchPointSave.Saving) return
+        val previous = _pointSave.value?.takeIf { it.first == draftId }?.second
+        _pointSave.value = draftId to SearchPointSave.Saving
+        viewModelScope.launch {
+            val result = try {
+                write()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: CategoryTemplateException) {
+                SearchPointSave.Failed(e.message ?: "模板字段与点位自定义字段冲突，请更换分类")
+            } catch (_: Exception) {
+                if (previous is SearchPointSave.Saved) {
+                    previous.copy(memberships = previous.memberships.mapValues { (_, status) ->
+                        if (status == ListMembership.SAVED) status else ListMembership.UNVERIFIED
+                    })
+                } else {
+                    SearchPointSave.Failed("未能核实保存结果，请重试")
+                }
+            }
+            _pointSave.value = draftId to result
+        }
+    }
+
+    private suspend fun finishMemberships(place: PlaceEntity, listIds: Set<String>): SearchPointSave.Saved =
+        SearchPointSave.Saved(
+            place,
+            checkListMemberships(listIds, { listRepository.isPlaceInList(place.id, it) }) {
+                listRepository.addPlace(place.id, it)
+            },
+        )
+
+    internal suspend fun lookupPlace(
+        item: SuggestionItem,
+        name: String = effectivePlaceName("", item.name),
+    ): PlaceLookup {
+        val existing = findExisting(item, name)
+        if (existing != null) {
+            return PlaceLookup(existing = existing.place, reason = existing.reason)
+        }
+        val lat = item.lat ?: return PlaceLookup()
+        val lng = item.lng ?: return PlaceLookup()
+        val near = placeRepository.findVeryClosePlace(lat, lng)
+        val sameName = placeRepository.getAll().filter {
+            it.name.trim().equals(name.trim(), ignoreCase = true) ||
+                it.name.trim().equals(item.name.trim(), ignoreCase = true)
+        }
+        return PlaceLookup(similar = (listOfNotNull(near) + sameName).distinctBy { it.id })
+    }
+
+    private data class ExistingMatch(val place: PlaceEntity, val reason: DuplicateReason)
+
+    private suspend fun findExisting(
+        item: SuggestionItem,
+        name: String = effectivePlaceName("", item.name),
+    ): ExistingMatch? {
+        val uid = item.uid?.takeIf { it.isNotBlank() }
+        if (uid != null) {
+            placeRepository.findByPoiUid(uid)?.let { return ExistingMatch(it, DuplicateReason.PoiUid) }
+        }
+        val lat = item.lat ?: return null
+        val lng = item.lng ?: return null
+        val originalName = effectivePlaceName("", item.name)
+        placeRepository.findNearbyDuplicate(originalName, lat, lng)
+            ?.let { return ExistingMatch(it, DuplicateReason.OriginalName) }
+        if (name != originalName) {
+            placeRepository.findNearbyDuplicate(name, lat, lng)
+                ?.let { return ExistingMatch(it, DuplicateReason.CustomName) }
+        }
+        return null
     }
 
     fun saveCity(cityName: String) {
+        cityChosen = true
+        applyCity(cityName)
         viewModelScope.launch {
-            _city.value = cityName
             Prefs.saveLastCity(appContext, cityName)
         }
+    }
+
+    private fun applyCity(cityName: String?) {
+        if (_city.value == cityName) return
+        _city.value = cityName
+        if (query.isNotBlank()) search(query.trim())
     }
 
     /** @return null = 名称冲突 */

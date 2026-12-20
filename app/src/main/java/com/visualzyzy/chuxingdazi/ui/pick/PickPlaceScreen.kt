@@ -1,5 +1,6 @@
 package com.visualzyzy.chuxingdazi.ui.pick
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -33,6 +34,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -53,6 +55,12 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -70,7 +78,11 @@ import com.visualzyzy.chuxingdazi.ui.common.IconPickerDialog
 import com.visualzyzy.chuxingdazi.ui.common.NewCategoryDialog
 import com.visualzyzy.chuxingdazi.ui.common.PlaceIconRow
 import com.visualzyzy.chuxingdazi.ui.map.MapHost
+import kotlin.coroutines.resume
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -104,10 +116,10 @@ fun PickPlaceScreen(
     val context = LocalContext.current
     val viewModel: PickPlaceViewModel = hiltViewModel()
     val scope = rememberCoroutineScope()
-    // 坐标调整被版本守卫拒绝（点位刚被其它操作改过）时提示，不静默失败
+    var saveError by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(Unit) {
         viewModel.writeEvents.collect { msg ->
-            android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show()
+            saveError = msg
         }
     }
     val categories by viewModel.categories.collectAsState()
@@ -143,14 +155,25 @@ fun PickPlaceScreen(
     // MapView 实际挂载就绪（MapHost 异步预载完成后）：坐标定位/定位/渲染 effect 以此为 key。
     var mapReady by remember { mutableStateOf(false) }
     // 第十六轮：一动地图就收起选点提示（避免压住 POI 名）
-    var centerLat by remember { mutableStateOf(initialLat) }
-    var centerLng by remember { mutableStateOf(initialLng) }
+    var centerLat by rememberSaveable { mutableStateOf(initialLat) }
+    var centerLng by rememberSaveable { mutableStateOf(initialLng) }
     var geoInfo by remember { mutableStateOf<MapController.ReverseGeocodeInfo?>(null) }
     var geocoding by remember { mutableStateOf(false) }
-    var nameInput by remember { mutableStateOf("") }
-    var selectedCategoryId by remember { mutableStateOf("other") }
-    var noteInput by remember { mutableStateOf("") }
-    val fieldInputs = remember { mutableStateMapOf<String, String>() }
+    var cameraMoving by remember { mutableStateOf(false) }
+    var nearbyPlace by remember { mutableStateOf<PlaceEntity?>(null) }
+    var nameInput by rememberSaveable { mutableStateOf("") }
+    var selectedCategoryId by rememberSaveable { mutableStateOf("other") }
+    var noteInput by rememberSaveable { mutableStateOf("") }
+    val fieldInputs = rememberSaveable(
+        saver = androidx.compose.runtime.saveable.listSaver(
+            save = { values -> values.entries.flatMap { listOf(it.key, it.value) } },
+            restore = { flat ->
+                mutableStateMapOf<String, String>().apply {
+                    flat.chunked(2).forEach { (key, value) -> put(key, value) }
+                }
+            },
+        ),
+    ) { mutableStateMapOf<String, String>() }
     // 点位自定义字段 schema（字段模板升级 §3.2）：新建态存表单状态，随保存同事务落库；
     // rememberSaveable（JSON 串）——新建分类/调色跨页往返时不丢已加字段
     var customSchemaJson by rememberSaveable { mutableStateOf("[]") }
@@ -170,12 +193,15 @@ fun PickPlaceScreen(
         }
     }
     // 第十一轮（2026-11-11）：点位自定义图标（null = 跟随分类；只在添加时设置，S29 也可改）
-    var customIconKey by remember { mutableStateOf<String?>(null) }
+    var customIconKey by rememberSaveable { mutableStateOf<String?>(null) }
     var showIconPicker by remember { mutableStateOf(false) }
     // 第十六轮：选点提示 4 秒/首次手势后自动收起
     var showPickHint by remember { mutableStateOf(true) }
     // 切换分类 → 图标重置为跟随新分类（图标语义跟分类走）
-    LaunchedEffect(selectedCategoryId) { customIconKey = null }
+    fun selectCategory(id: String) {
+        if (id != selectedCategoryId) customIconKey = null
+        selectedCategoryId = id
+    }
 
     // P18（2026-11-02）：卡片拖拽高度。null = 跟随内容自适应；非 null = 用户拖动后的固定高度。
     var cardOverrideHeightPx by remember { mutableStateOf<Int?>(null) }
@@ -229,6 +255,18 @@ fun PickPlaceScreen(
 
     // 准星中心（窗口坐标）：选点/逆地理/恢复镜头都以它为锚（不用 status.target，见下方说明）
     var crosshairCenter by remember { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
+    var crosshairTopPx by remember { mutableIntStateOf(0) }
+    var selectionRevision by remember { mutableIntStateOf(0) }
+
+    fun updateSelection(lat: Double?, lng: Double?) {
+        if (centerLat == lat && centerLng == lng) return
+        selectionRevision++
+        centerLat = lat
+        centerLng = lng
+        geocoding = lat != null && lng != null
+        geoInfo = null
+        nearbyPlace = null
+    }
 
     // 地图就绪：有显式坐标（长按/调整）→ 定位过去；否则恢复上次相机位置（不跳回北京）。
     // 用 moveSoScreenPointIsAt 让准星精确落回目标点（渲染中心 ≠ 准星，差半屏，直接移 target 会错位）
@@ -242,23 +280,21 @@ fun PickPlaceScreen(
     //   半个卡片高（主界面中心显示在全屏中心、被卡片盖住，准星指的是它上方）；修复后
     //   「进入前的地图中心点」自动移动到准星处（上半区中心），与用户要求一致。
     // ②对位前等两帧（withFrameNanos），确保读到的是准星收敛后的最终位置。
-    var initialCameraApplied by remember { mutableStateOf(false) }
+    var positioningInitialCamera by remember { mutableStateOf(true) }
     val cameraTargetReady = mapReady &&
         crosshairCenter != androidx.compose.ui.geometry.Offset.Zero &&
         cardHeightPx > 0 &&
         (!isAdjustMode || adjustPlace != null)
     LaunchedEffect(cameraTargetReady) {
-        if (!cameraTargetReady || initialCameraApplied) return@LaunchedEffect
-        initialCameraApplied = true
+        if (!cameraTargetReady || !positioningInitialCamera) return@LaunchedEffect
         viewModel.kickRegionHeal()
         androidx.compose.runtime.withFrameNanos { }
         androidx.compose.runtime.withFrameNanos { }
-        val lat = initialLat ?: adjustPlace?.lat
-        val lng = initialLng ?: adjustPlace?.lng
+        val lat = centerLat ?: adjustPlace?.lat
+        val lng = centerLng ?: adjustPlace?.lng
         val c = crosshairCenter
+        crosshairAnchorY = crosshairTopPx
         if (lat != null && lng != null) {
-            centerLat = lat
-            centerLng = lng
             // D1（第十一轮 2026-11-11）：pointed 链路（keepZoom=true）沿用主界面相机快照里的
             // 缩放级别——进 S06 只重新居中、不发生缩放变化；长按/调整未传时保持原 17f
             val zoomLevel = if (keepZoom) {
@@ -269,18 +305,27 @@ fun PickPlaceScreen(
             controller.moveSoScreenPointIsAt(c.x.toInt(), c.y.toInt(), com.tencent.tencentmap.mapsdk.maps.model.LatLng(lat, lng), zoomLevel)
         } else {
             Prefs.cameraSnapshot(context)?.let { snap ->
-                centerLat = snap.lat
-                centerLng = snap.lng
                 controller.moveSoScreenPointIsAt(c.x.toInt(), c.y.toInt(), com.tencent.tencentmap.mapsdk.maps.model.LatLng(snap.lat, snap.lng), snap.zoom)
             }
         }
+        val selected = controller.screenPointToLatLng(c.x.toInt(), c.y.toInt())
+        updateSelection(selected?.latitude, selected?.longitude)
+        geocoding = selected != null
+        cameraMoving = false
+        positioningInitialCamera = false
     }
 
     // 相机静止 → 更新标注中心 + 持久化相机（返回 S03 时保持原位）
-    // 逆地理结果用 epoch 防串台：任何新意图（手势开始/新中心）都递增，晚到的旧回调丢弃——
-    // 否则连续拖放微调时，慢返回的旧地址会覆盖当前位置（真机实测：准星在北七家、地址是禄米仓）
-    val geocodeEpoch = remember { intArrayOf(0) }
-    var geocodeJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    fun beginCameraMove() {
+        if (!cameraMoving) selectionRevision++
+        showPickHint = false
+        cameraMoving = true
+        geocoding = false
+        geoInfo = null
+        nearbyPlace = null
+        crosshairAnchorY = null
+    }
+
     LaunchedEffect(mapReady) {
         if (mapReady) {
             controller.onCameraIdle = { _, _, zoom ->
@@ -291,44 +336,51 @@ fun PickPlaceScreen(
                     crosshairCenter.x.toInt(),
                     crosshairCenter.y.toInt(),
                 )
-                if (ll != null) {
-                    centerLat = ll.latitude
-                    centerLng = ll.longitude
+                if (!positioningInitialCamera) {
+                    // 地址和附近点位改变底卡高度时，保持本次选点的准星位置。
+                    crosshairAnchorY = crosshairTopPx
+                    updateSelection(ll?.latitude, ll?.longitude)
+                    if (cameraMoving) geocoding = ll != null
+                }
+                if (ll != null && !positioningInitialCamera) {
                     scope.launch { Prefs.saveCamera(context, ll.latitude, ll.longitude, zoom) }
                 }
-                // 手指重新按上地图 → 作废已排队/已发出的读取（大缩放级别下连续拖放微调不被打断）
+                cameraMoving = false
             }
-            // 手指重新按上地图 → 作废已排队/已发出的读取（大缩放级别下连续拖放微调不被打断）
-            controller.onCameraGestureStarted = {
-            showPickHint = false
-                geocodeEpoch[0]++
-                geocodeJob?.cancel()
-                geocodeJob = null
-                geocoding = false
-                crosshairAnchorY = null // P18：地图手势恢复准星「剩余区域居中」
-            }
+            controller.onCameraGestureStarted = { beginCameraMove() }
         }
     }
 
     // 相机中心变化 → 800ms 防抖逆地理（§6 S06：松手后才刷新；拉长防抖给多次拖放微调留操作余量）
-    LaunchedEffect(centerLat, centerLng) {
+    LaunchedEffect(mapReady, selectionRevision, cameraMoving, positioningInitialCamera) {
         val lat = centerLat ?: return@LaunchedEffect
         val lng = centerLng ?: return@LaunchedEffect
-        // P66（2026-11-04）第四轮：删掉 P16.3 的「准星处水滴预览标记」——它会跟着准星一起动，
-        // 被误读为"当前位置图标跟着准星跑"。选点指示只保留准星本体；
-        // 用户真实位置由下方 startLocate 的 SDK 定位蓝点表达（保持在真实位置不动）。
-        geocodeEpoch[0]++
-        val myEpoch = geocodeEpoch[0]
+        if (!mapReady || cameraMoving || positioningInitialCamera) return@LaunchedEffect
+        val requestedRevision = selectionRevision
         geocoding = true
-        val job = launch {
-            delay(800)
-            controller.reverseGeocode(lat, lng) { info ->
-                if (geocodeEpoch[0] != myEpoch) return@reverseGeocode
-                geoInfo = info
-                geocoding = false
+        delay(800)
+        val info = withTimeoutOrNull(10_000L) {
+            suspendCancellableCoroutine<MapController.ReverseGeocodeInfo?> { pending ->
+                controller.reverseGeocode(lat, lng) { if (pending.isActive) pending.resume(it) }
             }
         }
-        geocodeJob = job
+        if (!mapReady || cameraMoving || selectionRevision != requestedRevision) return@LaunchedEffect
+        geoInfo = info
+        geocoding = false
+    }
+
+    LaunchedEffect(selectionRevision, cameraMoving, positioningInitialCamera, places) {
+        nearbyPlace = null
+        val lat = centerLat ?: return@LaunchedEffect
+        val lng = centerLng ?: return@LaunchedEffect
+        if (cameraMoving || positioningInitialCamera) return@LaunchedEffect
+        nearbyPlace = try {
+            viewModel.nearDuplicateOf(lat, lng, editPlaceId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
     }
 
     // P66（2026-11-04）第四轮：S06 内显示用户当前位置蓝点（SDK 定位图层，地图拖动时蓝点
@@ -351,9 +403,8 @@ fun PickPlaceScreen(
         controller.onStackTap = { ids ->
             val pts = places.filter { it.id in ids }
                 .map { com.tencent.tencentmap.mapsdk.maps.model.LatLng(it.lat, it.lng) }
-            if (pts.isNotEmpty()) {
-                val builder = com.tencent.tencentmap.mapsdk.maps.model.LatLngBounds.Builder()
-                pts.forEach { builder.include(it) }
+            if (!positioningInitialCamera && pts.isNotEmpty()) {
+                beginCameraMove()
                 controller.fitBoundsGroup(pts)
             }
         }
@@ -367,11 +418,13 @@ fun PickPlaceScreen(
 
     // 第十六轮：保存位置前的 5 米近邻软确认（优化建议：调整/新增坐标不再完全不走查重）。
     // Triple(openEditor, 附近的点, 是否调整模式)；确认后照常保存。
-    var nearDupAsk by remember {
-        mutableStateOf<Triple<Boolean, PlaceEntity, Boolean>?>(null)
-    }
+    var confirmation by remember { mutableStateOf<PickConfirmation?>(null) }
+    var checkingNearby by remember { mutableStateOf(false) }
     // 调整坐标保存中由 ViewModel 持有：提交期间忽略重复点击，写事务不随组合/配置变化取消
     val adjustingSave by viewModel.adjustSaving.collectAsStateWithLifecycle()
+    val creatingPlace by viewModel.newSaving.collectAsStateWithLifecycle()
+    val saveBusy = checkingNearby || adjustingSave || creatingPlace
+    BackHandler(enabled = saveBusy) { }
     val adjustSaved by viewModel.adjustSaved.collectAsStateWithLifecycle()
     LaunchedEffect(adjustSaved) {
         if (adjustSaved) {
@@ -383,12 +436,11 @@ fun PickPlaceScreen(
     val doSave: (openEditor: Boolean, adjust: Boolean) -> Unit = { openEditor, adjust ->
         val lat = centerLat
         val lng = centerLng
-        if (lat == null || lng == null) {
-            android.widget.Toast.makeText(context, "还没有选定位置", android.widget.Toast.LENGTH_SHORT).show()
+        if (lat == null || lng == null || cameraMoving || positioningInitialCamera || geocoding || !mapReady) {
+            saveError = "请先在地图上选定位置"
         } else {
             val nameCandidate = geoInfo?.nameCandidate.orEmpty()
             val address = geoInfo?.address?.takeIf { it.isNotBlank() }
-                ?: "%.6f, %.6f".format(lat, lng) // 逆地理失败显示坐标文本，不阻塞添加（§6 S06 边界）
             if (adjust && editPlaceId != null) {
                 if (!adjustingSave) {
                     // 坐标变了 → province/city 用本次逆地理结果一并刷新（拿不到则保留旧值，自愈兜底）
@@ -424,56 +476,71 @@ fun PickPlaceScreen(
                         onSaved()
                         if (openEditor) onOpenEditor(place.id)
                     },
-                    onDuplicate = {
-                        android.widget.Toast.makeText(
-                            context,
-                            "这个地点已经在库里了",
-                            android.widget.Toast.LENGTH_SHORT,
-                        ).show()
-                    },
+                    onDuplicate = { saveError = "这个地点已经在点位库中" },
                 )
             }
         }
     }
 
-    val saveAndClose: (openEditor: Boolean) -> Unit = { openEditor ->
+    val saveAndClose: (openEditor: Boolean) -> Unit = save@{ openEditor ->
+        if (saveBusy || checkingNearby || confirmation != null) return@save
         val lat = centerLat
         val lng = centerLng
-        if (lat == null || lng == null) {
-            android.widget.Toast.makeText(context, "还没有选定位置", android.widget.Toast.LENGTH_SHORT).show()
+        if (lat == null || lng == null || cameraMoving || positioningInitialCamera || geocoding || !mapReady) {
+            saveError = "请先在地图上选定位置"
         } else {
+            saveError = null
+            checkingNearby = true
+            val selectedRevision = selectionRevision
             scope.launch {
-                val excludeId = if (isAdjustMode) editPlaceId else null
-                val near = viewModel.nearDuplicateOf(lat, lng, excludeId)
-                if (near != null) {
-                    nearDupAsk = Triple(openEditor, near, isAdjustMode)
-                } else {
-                    doSave(openEditor, isAdjustMode)
+                try {
+                    val near = viewModel.nearDuplicateOf(lat, lng, editPlaceId)
+                    if (selectedRevision != selectionRevision || cameraMoving) {
+                        saveError = "位置已变化，请重新核对"
+                        return@launch
+                    }
+                    if (near != null || isAdjustMode || geoInfo?.address.isNullOrBlank()) {
+                        confirmation = PickConfirmation(openEditor, near, selectedRevision)
+                    } else {
+                        doSave(openEditor, isAdjustMode)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    saveError = "未能核对附近点位，请重试"
+                } finally {
+                    checkingNearby = false
                 }
             }
         }
     }
 
-    // 近邻确认框：5 米内已有点位仍要保存 / 取消
-    nearDupAsk?.let { (openEditor, near, adjust) ->
+    confirmation?.let { selection ->
         androidx.compose.material3.AlertDialog(
-            onDismissRequest = { nearDupAsk = null },
-            title = { Text("附近已有点位", fontSize = 15.sp, fontWeight = FontWeight.SemiBold) },
+            onDismissRequest = { confirmation = null },
+            title = { Text(if (selection.near == null) "核对选定位置" else "附近已有点位") },
             text = {
-                Text(
-                    "新位置 5 米内已有点位「${near.name}」，\n仍要${if (adjust) "保存这个位置" else "添加为新点位"}吗？",
-                    fontSize = 13.sp,
-                    lineHeight = 19.sp,
-                )
+                Column {
+                    geoInfo?.address?.takeIf { it.isNotBlank() }?.let { Text(it) }
+                        ?: Text("暂未识别地址，请本人在地图上核对位置。")
+                    selection.near?.let { near ->
+                        Text("5 米内已有「${near.name}」")
+                        near.address?.let { Text(it) }
+                    }
+                }
             },
             confirmButton = {
-                androidx.compose.material3.TextButton(onClick = {
-                    nearDupAsk = null
-                    doSave(openEditor, adjust)
-                }) { Text("仍要保存", color = MaterialTheme.colorScheme.primary) }
+                TextButton(onClick = {
+                    confirmation = null
+                    if (selection.revision == selectionRevision && !cameraMoving) {
+                        doSave(selection.openEditor, isAdjustMode)
+                    } else {
+                        saveError = "位置已变化，请重新核对"
+                    }
+                }) { Text(if (isAdjustMode) "确认保存位置" else "确认选点并保存") }
             },
             dismissButton = {
-                androidx.compose.material3.TextButton(onClick = { nearDupAsk = null }) { Text("取消") }
+                TextButton(onClick = { confirmation = null }) { Text("返回地图核对") }
             },
         )
     }
@@ -485,11 +552,10 @@ fun PickPlaceScreen(
             .onGloballyPositioned { containerHeightPx = it.size.height },
     ) {
         if (!mapAvailable) {
-            Text(
-                text = "地图不可用，请先配置 AK",
-                modifier = Modifier.align(Alignment.Center),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
+                Text("地图不可用，请先配置地图密钥")
+                TextButton(onClick = onDismiss) { Text("返回") }
+            }
         } else {
             MapHost(
                 controller = controller,
@@ -511,6 +577,7 @@ fun PickPlaceScreen(
                     .align(Alignment.TopCenter)
                     .offset(y = with(density) { crosshairY.toDp() })
                     .onGloballyPositioned { coords ->
+                        crosshairTopPx = crosshairY
                         val topLeft = coords.localToWindow(androidx.compose.ui.geometry.Offset.Zero)
                         crosshairCenter = androidx.compose.ui.geometry.Offset(
                             topLeft.x + coords.size.width / 2f,
@@ -518,14 +585,12 @@ fun PickPlaceScreen(
                         )
                         // 冻结期间准星若被上推 → 现场重算选点，保持显示的地址与准星一致
                         //（D3 后冻结期间准星不再移动，此分支仅在跨手势高度自适应变化时生效）
-                        if (crosshairAnchorY != null) {
-                            controller.screenPointToLatLng(
+                        if (crosshairAnchorY != null && !positioningInitialCamera && !cameraMoving) {
+                            val selected = controller.screenPointToLatLng(
                                 crosshairCenter.x.toInt(),
                                 crosshairCenter.y.toInt(),
-                            )?.let {
-                                centerLat = it.latitude
-                                centerLng = it.longitude
-                            }
+                            )
+                            updateSelection(selected?.latitude, selected?.longitude)
                         }
                     },
             )
@@ -575,6 +640,7 @@ fun PickPlaceScreen(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
+                    .semantics { paneTitle = if (isAdjustMode) "调整点位位置" else "从地图选点" }
                     .then(
                         cardOverrideHeightPx?.let {
                             Modifier.height(with(density) { it.coerceAtLeast(dragMinPx).toDp() })
@@ -651,21 +717,26 @@ fun PickPlaceScreen(
                             // 遗留 #5：真实内容高度在这里测（见上方修复注记）
                             .onGloballyPositioned { scrollContentHeightPx = it.size.height },
                     ) {
-                    // 地址行：编码中骨架屏（§6 S06）
-                    if (geocoding) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(18.dp)
-                                .background(Color(0xFFEFF2F6), RoundedCornerShape(6.dp)),
-                        )
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth(0.6f)
-                                .height(14.dp)
-                                .background(Color(0xFFF4F6F8), RoundedCornerShape(6.dp)),
-                        )
+                    Text(if (isAdjustMode) "调整点位位置" else "地图选点", modifier = Modifier.semantics { heading() })
+                    if (cameraMoving || positioningInitialCamera) {
+                        Text("移动地图后核对选点")
+                        if (cameraMoving && !positioningInitialCamera && mapReady) {
+                            TextButton(onClick = {
+                                val point = controller.screenPointToLatLng(
+                                    crosshairCenter.x.toInt(), crosshairCenter.y.toInt(),
+                                )
+                                if (point == null) {
+                                    saveError = "无法读取准星位置，请在地图停稳后重试"
+                                } else {
+                                    crosshairAnchorY = crosshairTopPx
+                                    updateSelection(point.latitude, point.longitude)
+                                    geocoding = true
+                                    cameraMoving = false
+                                }
+                            }) { Text("地图停稳后重新核对位置") }
+                        }
+                    } else if (geocoding) {
+                        Text("正在查找选点地址…")
                     } else {
                         val info = geoInfo
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -677,24 +748,21 @@ fun PickPlaceScreen(
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Column(modifier = Modifier.weight(1f)) {
+                                val candidate = info?.nameCandidate?.takeIf { it.isNotBlank() }
                                 Text(
-                                    text = info?.semantic?.ifBlank { null }
-                                        ?: info?.address?.ifBlank { null }
-                                        ?: centerLat?.let { lat ->
-                                            "%.6f, %.6f".format(lat, centerLng)
-                                        }
-                                        ?: "拖动地图选择位置",
+                                    text = if (candidate != null) "候选名称 · $candidate" else "未识别候选名称",
                                     fontSize = 14.sp,
                                     fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
                                 )
-                                if (!info?.address.isNullOrBlank()) {
-                                    Text(
-                                        text = info!!.address,
-                                        fontSize = 11.5.sp,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                    )
+                                val address = info?.address?.takeIf { it.isNotBlank() }
+                                Text(
+                                    text = if (address != null) "地址 · $address" else "未获取地址，请本人在地图上核对位置",
+                                    fontSize = 11.5.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                nearbyPlace?.let { near ->
+                                    Text("附近已有点位 · ${near.name}")
+                                    near.address?.let { Text(it) }
                                 }
                             }
                         }
@@ -707,7 +775,7 @@ fun PickPlaceScreen(
                             value = nameInput,
                             onValueChange = { nameInput = com.visualzyzy.chuxingdazi.ui.common.NameLimit.clamp(it) },
                             singleLine = true,
-                            placeholder = { Text("给这个地点起个名字（选填）", fontSize = 13.sp) },
+                            label = { Text("地点名称（选填）", fontSize = 13.sp) },
                             shape = RoundedCornerShape(13.dp),
                             modifier = Modifier.fillMaxWidth(),
                         )
@@ -721,7 +789,7 @@ fun PickPlaceScreen(
                     CategorySelectorRow(
                         categories = categories,
                         selectedId = selectedCategoryId,
-                        onSelect = { selectedCategoryId = it },
+                        onSelect = ::selectCategory,
                         onNewCategory = { showNewCategoryDialog = true },
                         scrollState = categoryScrollState,
                     )
@@ -778,13 +846,11 @@ fun PickPlaceScreen(
                             },
                         )
                         // 备注
-                        Text(text = "备注", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Spacer(modifier = Modifier.height(4.dp))
                         OutlinedTextField(
                             value = noteInput,
                             onValueChange = { noteInput = it },
                             shape = RoundedCornerShape(11.dp),
-                            placeholder = { Text("想记点什么都可以（选填）", fontSize = 12.sp) },
+                            label = { Text("备注（选填）", fontSize = 12.sp) },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(64.dp),
@@ -792,15 +858,18 @@ fun PickPlaceScreen(
                         Spacer(modifier = Modifier.height(10.dp))
                     }
 
-                    // 按钮行：取消（92dp 灰）+ 标注此地点（主色；长按进 S08 填更多信息）
+                    saveError?.let { Text(it, color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
+                    val canSave = mapReady && !saveBusy && !cameraMoving && !positioningInitialCamera &&
+                        !geocoding && centerLat != null && centerLng != null
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Surface(
                             shape = RoundedCornerShape(14.dp),
                             color = MaterialTheme.colorScheme.surfaceVariant,
                             modifier = Modifier
                                 .width(92.dp)
-                                .height(46.dp)
-                                .clickable(onClick = onDismiss),
+                                .height(48.dp)
+                                .clickable(enabled = !saveBusy, role = Role.Button, onClick = onDismiss),
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Text(
@@ -816,16 +885,17 @@ fun PickPlaceScreen(
                             color = MaterialTheme.colorScheme.primary,
                             modifier = Modifier
                                 .weight(1f)
-                                .height(46.dp)
+                                .height(48.dp)
                                 .combinedClickable(
-                                    enabled = !adjustingSave,
+                                    enabled = canSave,
+                                    role = Role.Button,
                                     onClick = { saveAndClose(false) },
-                                    onLongClick = { saveAndClose(true) },
+                                    onLongClick = if (isAdjustMode) null else ({ saveAndClose(true) }),
                                 ),
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Text(
-                                    text = if (adjustingSave) {
+                                    text = if (saveBusy) {
                                         "保存中…"
                                     } else if (isAdjustMode) {
                                         "保存位置"
@@ -838,6 +908,9 @@ fun PickPlaceScreen(
                                 )
                             }
                         }
+                    }
+                    if (!isAdjustMode) {
+                        TextButton(enabled = canSave, onClick = { saveAndClose(true) }) { Text("标注并编辑详情") }
                     }
                     Spacer(modifier = Modifier.height(14.dp))
                     }
@@ -852,7 +925,7 @@ fun PickPlaceScreen(
             onCreate = { name, iconKey, color ->
                 scope.launch {
                     viewModel.createCategory(name, iconKey, color)?.let { created ->
-                        selectedCategoryId = created.id // 新分类自动选中（坐标/名称状态不离开本屏，天然保留）
+                        selectCategory(created.id)
                         showNewCategoryDialog = false
                         // P12（2026-11-02）：新分类排在末尾，等列表刷新后由 LaunchedEffect 滚动到最后
                         pendingScrollToEnd = true
@@ -883,6 +956,12 @@ fun PickPlaceScreen(
         )
     }
 }
+
+private data class PickConfirmation(
+    val openEditor: Boolean,
+    val near: PlaceEntity?,
+    val revision: Int,
+)
 
 /** 高对比十字准星（问题 2：明显、居中于剩余地图区域）。 */
 @Composable

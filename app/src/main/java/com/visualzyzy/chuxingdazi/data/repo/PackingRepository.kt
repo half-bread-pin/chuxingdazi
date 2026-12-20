@@ -145,6 +145,14 @@ class PackingRepositoryImpl @Inject constructor(
     }
 
     override suspend fun restoreItem(item: PackingItemEntity) {
-        packingDao.insert(item)
+        db.withTransaction {
+            // 撤销可安全重试，已恢复且后来被编辑的物资不能被旧快照覆盖。
+            val current = packingDao.getById(item.id)
+            when {
+                current == null -> packingDao.insert(item)
+                current != item -> throw VersionConflictException(item.updatedAt, current.updatedAt)
+                else -> Unit
+            }
+        }
     }
 }

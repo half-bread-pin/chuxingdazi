@@ -20,6 +20,7 @@ import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
@@ -78,7 +79,7 @@ class MapConcurrentDeleteTest {
         val place = TestDb.place("p1", "西湖")
         db.placeDao().insert(place)
         val vm = viewModel()
-        val events = CopyOnWriteArrayList<String>()
+        val events = CopyOnWriteArrayList<VisitedWriteFailure>()
         val job = CoroutineScope(Dispatchers.Unconfined).launch {
             vm.writeEvents.collect { events += it }
         }
@@ -88,7 +89,8 @@ class MapConcurrentDeleteTest {
 
         awaitUntil { events.isNotEmpty() }
         job.cancel()
-        assertTrue(events.first().contains("删除"))
+        assertEquals(place.id, events.first().placeId)
+        assertTrue(events.first().message.contains("删除"))
     }
 
     @Test
@@ -96,7 +98,7 @@ class MapConcurrentDeleteTest {
         val place = TestDb.place("p1", "西湖")
         db.placeDao().insert(place)
         val vm = viewModel(DeletedDuringWritePlaceRepository(places))
-        val events = CopyOnWriteArrayList<String>()
+        val events = CopyOnWriteArrayList<VisitedWriteFailure>()
         val job = CoroutineScope(Dispatchers.Unconfined).launch {
             vm.writeEvents.collect { events += it }
         }
@@ -105,7 +107,8 @@ class MapConcurrentDeleteTest {
 
         awaitUntil { events.isNotEmpty() }
         job.cancel()
-        assertTrue(events.first().contains("删除"))
+        assertEquals(place.id, events.first().placeId)
+        assertTrue(events.first().message.contains("删除"))
     }
 }
 

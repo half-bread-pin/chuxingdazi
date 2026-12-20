@@ -12,10 +12,15 @@ import android.os.VibratorManager
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
-import android.widget.LinearLayout
-import android.widget.TextView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -26,6 +31,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -178,6 +184,7 @@ class BusGuideActivity : FragmentActivity() {
 
     /** 步行算路回调代际：进站切换/切段可能在引擎算完前发生，旧回调据此丢弃（防串线）。 */
     private var walkReqGen = 0
+    private val walkEngineRunning = mutableStateOf(false)
 
     // 无定位提示：SDK 定位缓冲在首帧到达前会按 interval 投 null；从「最后一次有效 fix」
     // 或「开始观察」起算持续 ≥5s，浮层弹居中提示卡（有效 fix 到达即自动消失）。
@@ -234,8 +241,7 @@ class BusGuideActivity : FragmentActivity() {
         val fresh = pending
         val snap = if (fresh != null) null else store.load()
         if (fresh == null && snap == null) {
-            android.widget.Toast.makeText(this, "公交导航数据缺失", android.widget.Toast.LENGTH_SHORT).show()
-            finish()
+            showGuideFailure("公交导航数据缺失") { finish() }
             return
         }
         val data = fresh ?: snap!!.pending
@@ -249,18 +255,20 @@ class BusGuideActivity : FragmentActivity() {
         restoreDegradedContinues = snap?.degradedLegContinues ?: false
         restoreOvershotWindowEndEpochMs = snap?.overshotWindowEndEpochMs
         restored = snap != null
+        showGuideWaiting("正在准备公交导航", ::exitAllInternal)
         NaviSdk.ensureInit(
             this,
             onReady = { setupNavi() },
-            onFail = { msg -> runOnUiThread { showDiagnostic(msg) } },
+            onFail = { runOnUiThread { showDiagnostic() } },
         )
     }
 
     private fun setupNavi() {
+        if (isFinishing || isDestroyed) return
         val data = guideData ?: run { finish(); return }
         val nav = NaviSdk.navigator(this, NaviSdk.NaviTravelMode.WALKING) as? NavigatorWalk
         if (nav == null) {
-            showDiagnostic("导航引擎未就绪（navigator=null）")
+            showDiagnostic()
             return
         }
         navigator = nav
@@ -269,14 +277,14 @@ class BusGuideActivity : FragmentActivity() {
             NavigatorZygote.with(this).view(NavigatorLayerRootWalk::class.java)
                 .also { it.addViewLayer(com.tencent.navix.ui.NavigatorLayerViewWalk(this)) }
         } catch (e: Throwable) {
-            showDiagnostic("${e.javaClass.simpleName}: ${e.message}")
+            showDiagnostic()
             return
         }
         if (root == null) {
-            showDiagnostic("SDK 未给出导航视图")
+            showDiagnostic()
             return
         }
-        val view = root as? View ?: run { showDiagnostic("导航视图类型异常"); return }
+        val view = root as? View ?: run { showDiagnostic(); return }
         layerRoot = root
         naviView = view
         setContentView(view)
@@ -292,9 +300,19 @@ class BusGuideActivity : FragmentActivity() {
         installOverlay()
 
         val obs = object : SimpleNavigatorWalkObserver() {
-            override fun onDidStartNavigation() = runOnUiThread { orchestrator?.onEngineStartOk() }
+            override fun onDidStartNavigation() = runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                val orch = orchestrator ?: return@runOnUiThread
+                if (orch.state.value.phase == BusLegPhase.WALK) walkEngineRunning.value = true
+                orch.onEngineStartOk()
+            }
+
             override fun onDidStartNavigationFail(routeId: String?, fail: NavNavigationStartFail?) =
-                runOnUiThread { orchestrator?.onEngineStartFail() }
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    walkEngineRunning.value = false
+                    orchestrator?.onEngineStartFail()
+                }
             override fun onWillArriveDestination() = runOnUiThread { orchestrator?.onEngineArrive() }
             override fun onDidStopNavigation() = onGuideStopped()
             override fun onGPSStatusChanged(info: NavGpsStatusInfo?) = Unit
@@ -324,6 +342,7 @@ class BusGuideActivity : FragmentActivity() {
                     locationLost.value = false
                     val trusted = loc.provider.equals("gps", ignoreCase = true)
                     runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
                         orchestrator?.onLocation(loc.latitude, loc.longitude, loc.speed, trusted)
                         // 地铁段只认可信定位：切换后当前段是地铁且本帧不可信 → 小蓝标/灰线原地不动
                         val inSubwayRide = orchestrator?.state?.value?.riding?.kind == RouteStepKind.SUBWAY
@@ -453,18 +472,20 @@ class BusGuideActivity : FragmentActivity() {
                 .build()
             val callback = object : RoutePlanRequestCallback<NavNonMotorRoute> {
                 override fun onResultCallback(plan: NavRoutePlan<NavNonMotorRoute>?, error: com.tencent.navix.api.model.NavError?) {
-                    if (gen != walkReqGen) return // 段已切换/重锚：旧算路结果作废，不得启动步行引导
-                    val routeId = (plan?.routes?.firstOrNull() as? NavNonMotorRoute)?.routeId
-                    if (routeId.isNullOrEmpty()) {
-                        runOnUiThread { orchestrator?.onEngineStartFail() }
-                        return
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed || gen != walkReqGen) return@runOnUiThread
+                        val routeId = (plan?.routes?.firstOrNull() as? NavNonMotorRoute)?.routeId
+                        if (routeId.isNullOrEmpty()) {
+                            orchestrator?.onEngineStartFail()
+                            return@runOnUiThread
+                        }
+                        // startNavigation 前关模拟器（非模拟路径标准动作）
+                        if (!NaviSdk.simulateEnabled) {
+                            runCatching { nav.simulator().setEnable(false) }
+                        }
+                        runCatching { nav.startNavigation(routeId) }
+                            .onFailure { orchestrator?.onEngineStartFail() }
                     }
-                    // startNavigation 前关模拟器（非模拟路径标准动作）
-                    if (!NaviSdk.simulateEnabled) {
-                        runCatching { navigator?.simulator()?.setEnable(false) }
-                    }
-                    val ok = runCatching { navigator?.startNavigation(routeId) }.isSuccess
-                    if (!ok) runOnUiThread { orchestrator?.onEngineStartFail() }
                 }
             }
             val ok = runCatching { nav.searchRoute(requester, callback) }.isSuccess
@@ -473,6 +494,7 @@ class BusGuideActivity : FragmentActivity() {
 
         override fun stopEngine() {
             walkReqGen++
+            walkEngineRunning.value = false
             val nav = navigator ?: return
             runCatching {
                 if (nav.isNavigating) {
@@ -1009,6 +1031,7 @@ class BusGuideActivity : FragmentActivity() {
 
     private fun exitAllInternal() {
         if (isFinishing || isDestroyed) return
+        walkReqGen++
         // 先停写盘并删快照：系统随后的 onPause / 迟到的采集写入不会再建出文件
         persistence.clear()
         // 时间戳必须在 finish 之前记——RouteScreen 的重定位观察者靠它触发（同 S12 口径）
@@ -1045,6 +1068,7 @@ class BusGuideActivity : FragmentActivity() {
                     onOvershotChoice = { orch.onOvershotChoice(it) },
                     onServiceReplan = { orch.onServiceReplan() },
                     onServiceDismiss = { orch.onServiceDismiss() },
+                    onExit = ::exitAllInternal,
                 )
             }
         }
@@ -1072,14 +1096,19 @@ class BusGuideActivity : FragmentActivity() {
         onOvershotChoice: (com.visualzyzy.chuxingdazi.data.navi.OvershotChoice) -> Unit,
         onServiceReplan: () -> Unit,
         onServiceDismiss: () -> Unit,
+        onExit: () -> Unit,
     ) {
-        Box(modifier = Modifier.fillMaxSize()) {
+        Box(modifier = Modifier.fillMaxSize().semantics { paneTitle = "公交导航" }) {
             // 段进度条（§一/§二）：WALK 态贴引擎导航条下缘（运行时实测 + 9dp 间隙≈原 1/4），
             // WAITING/RIDING/TRACKED 态直落屏顶（引擎已停、无导航条）；
             // bannerBottomDp 已换算到浮层坐标系（减浮层屏幕顶 91px），WALK 态不叠 statusBarsPadding，
             // 左右各留 10dp 与引擎导航条同宽，圆角比导航条略小（圆角长方形而非胶囊）
             val walkPhase = state.phase == BusLegPhase.WALK
-            if (state.steps.isNotEmpty() || (walkPhase && state.waitingFix)) {
+            val waitingForFix = walkPhase && state.waitingFix
+            val showProgress = state.steps.isNotEmpty() || waitingForFix
+            // 步行引导启动后，由引擎面板提供退出入口。
+            val showExit = !state.arrived && (!walkPhase || !walkEngineRunning.value)
+            if (showProgress || showExit) {
                 val topDp = if (walkPhase) bannerBottomDp.value + 9f else 0f
                 Column(
                     modifier = Modifier
@@ -1087,29 +1116,47 @@ class BusGuideActivity : FragmentActivity() {
                         .then(if (walkPhase) Modifier else Modifier.statusBarsPadding())
                         .padding(top = topDp.dp)
                         .fillMaxWidth()
-                        .padding(horizontal = 10.dp)
-                        // 点整条段进度条 → 行程分段弹窗；无段时无进度条语义，不挂点击
-                        .then(if (state.steps.isNotEmpty()) Modifier.clickable(onClick = onOpenTrip) else Modifier)
-                        .background(Color(0x66000000), RoundedCornerShape(12.dp))
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                        .padding(horizontal = 10.dp),
                 ) {
-                    if (state.steps.isNotEmpty()) {
-                        SegmentProgressPills(
-                            steps = state.steps,
-                            currentIndex = state.currentIndex,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-                    if (state.waitingFix && walkPhase) {
-                        Text(
-                            text = "正在等待定位…",
-                            fontSize = 12.sp,
-                            color = Color.White,
+                    if (showProgress) {
+                        Column(
                             modifier = Modifier
-                                .padding(top = 8.dp)
-                                .background(Color(0x99000000), RoundedCornerShape(10.dp))
-                                .padding(horizontal = 12.dp, vertical = 5.dp),
-                        )
+                                .fillMaxWidth()
+                                .then(
+                                    if (state.steps.isNotEmpty()) {
+                                        Modifier.clickable(role = Role.Button, onClickLabel = "查看行程分段", onClick = onOpenTrip)
+                                    } else Modifier,
+                                )
+                                .background(Color(0x66000000), RoundedCornerShape(12.dp))
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                        ) {
+                            if (state.steps.isNotEmpty()) {
+                                SegmentProgressPills(
+                                    steps = state.steps,
+                                    currentIndex = state.currentIndex,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                            if (waitingForFix) {
+                                Text(
+                                    text = "正在等待定位…",
+                                    fontSize = 12.sp,
+                                    color = Color.White,
+                                    modifier = Modifier
+                                        .padding(top = 8.dp)
+                                        .background(Color(0x99000000), RoundedCornerShape(10.dp))
+                                        .padding(horizontal = 12.dp, vertical = 5.dp),
+                                )
+                            }
+                        }
+                    }
+                    if (showExit) {
+                        Button(
+                            onClick = onExit,
+                            modifier = Modifier.align(Alignment.End),
+                        ) {
+                            Text("退出公交导航")
+                        }
                     }
                 }
             }
@@ -1144,9 +1191,9 @@ class BusGuideActivity : FragmentActivity() {
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
                         .padding(end = 16.dp, bottom = (infoBarTopDp + 9f).dp)
-                        .height(36.dp)
+                        .height(48.dp)
                         .background(Color(0xCC1B1F27), RoundedCornerShape(10.dp))
-                        .clickable(onClick = onEnterStation)
+                        .clickable(role = Role.Button, onClick = onEnterStation)
                         .padding(horizontal = 14.dp),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -1158,72 +1205,28 @@ class BusGuideActivity : FragmentActivity() {
                     )
                 }
             }
-            // 站序弹窗（临时层；BACK/点外部关闭）
             if (state.stationDialogOpen && state.riding != null) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(Color(0x52000000))
-                        .clickable(onClick = onCloseStations),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    StationListDialog(riding = state.riding!!, onDismiss = onCloseStations)
-                }
+                StationListDialog(riding = state.riding!!, onDismiss = onCloseStations)
             }
-            // 行程分段弹窗（点段进度条弹出；BACK/点外部关闭，口径同站序弹窗）
             if (state.tripDialogOpen && state.steps.isNotEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(Color(0x52000000))
-                        .clickable(onClick = onCloseTrip),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    TripSegmentsDialog(
-                        steps = state.steps,
-                        currentIndex = state.currentIndex,
-                        onDismiss = onCloseTrip,
-                    )
-                }
+                TripSegmentsDialog(
+                    steps = state.steps,
+                    currentIndex = state.currentIndex,
+                    onDismiss = onCloseTrip,
+                )
             }
-            // 断链选择卡（§3.4；卡片必须显式选择，scrim 与卡片本体都不点透）
             state.breakInfo?.let { info ->
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(Color(0x6E000000))
-                        .clickable(
-                            interactionSource = androidx.compose.foundation.interaction.MutableInteractionSource(),
-                            indication = null,
-                        ) {},
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Box(Modifier.padding(horizontal = 18.dp)) {
-                        BreakChoiceCard(breakInfo = info, onChoice = onBreakChoice)
-                    }
+                GuideChoiceDialog("选择后续出行方式") {
+                    BreakChoiceCard(breakInfo = info, onChoice = onBreakChoice)
                 }
             }
-            // 坐过站卡（§3.3c；同上不点透）
             state.overshotFrom?.let { fromStation ->
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(Color(0x6E000000))
-                        .clickable(
-                            interactionSource = androidx.compose.foundation.interaction.MutableInteractionSource(),
-                            indication = null,
-                        ) {},
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Box(Modifier.padding(horizontal = 18.dp)) {
-                        OvershotCard(
-                            fromStation = fromStation,
-                            // 读编排器随 overshotFrom 发布的快照（坐过站时 phase=WALK、
-                            // riding=null，不能读 state.riding）
-                            hasNextAfterAlight = state.overshotHasNext,
-                            onChoice = onOvershotChoice,
-                        )
-                    }
+                GuideChoiceDialog("坐过站提示") {
+                    OvershotCard(
+                        fromStation = fromStation,
+                        hasNextAfterAlight = state.overshotHasNext,
+                        onChoice = onOvershotChoice,
+                    )
                 }
             }
             // 提前下车轻确认框（§3.3b）
@@ -1243,40 +1246,20 @@ class BusGuideActivity : FragmentActivity() {
         }
     }
 
-    // ---- 诊断层（引擎初始化失败兜底，同 S12 形态精简版）----
-    private fun showDiagnostic(msg: String) {
-        android.util.Log.e("NaviDiag", "bus guide setup failed. init=${NaviSdk.initMessage} detail=$msg")
-        val info = TextView(this).apply {
-            setTextColor(AndroidColor.WHITE)
-            textSize = 13f
-            setPadding(48, 140, 48, 40)
-            setText(
-                buildString {
-                    appendLine("公交导航暂时不可用")
-                    appendLine()
-                    appendLine("导航引擎初始化失败，请返回后选择「腾讯地图 App」等跳转方式。")
-                    appendLine()
-                    appendLine("——诊断信息——")
-                    appendLine("init=${NaviSdk.initMessage}")
-                    appendLine(msg)
-                },
-            )
+    /** 切换方式、下车或结束导航需要明确选择。 */
+    @Composable
+    private fun GuideChoiceDialog(title: String, content: @Composable () -> Unit) {
+        Dialog(
+            onDismissRequest = {},
+            properties = DialogProperties(dismissOnBackPress = false, dismissOnClickOutside = false),
+        ) {
+            Box(Modifier.verticalScroll(rememberScrollState()).semantics { paneTitle = title }) {
+                content()
+            }
         }
-        val back = TextView(this).apply {
-            setTextColor(AndroidColor.WHITE)
-            textSize = 15f
-            setText("返 回")
-            setPadding(48, 40, 48, 40)
-            setOnClickListener { finish() }
-        }
-        setContentView(
-            LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                addView(info)
-                addView(back)
-            },
-        )
     }
+
+    private fun showDiagnostic() = showGuideFailure("公交导航暂时不可用", ::exitAllInternal)
 
     // ---- 生命周期（照抄 NavGuideActivity）----
 

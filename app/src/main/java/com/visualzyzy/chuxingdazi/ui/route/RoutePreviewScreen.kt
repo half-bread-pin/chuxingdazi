@@ -23,6 +23,8 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -50,11 +52,13 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.tencent.tencentmap.mapsdk.maps.MapView
 import com.tencent.tencentmap.mapsdk.maps.TencentMapOptions
 import com.tencent.tencentmap.mapsdk.maps.model.LatLng
@@ -71,15 +75,11 @@ private val WALK_GRAY_COLOR = Color(0xFF8A93A3)
 private val START_BLUE = Color(0xFF1B6EF3)
 private val END_RED = Color(0xFFE5484D)
 
-/**
- * S10 → S30 预览快照：进程内存单例（tempView 同族先例——RouteScheme 含数百个 LatLng，
- * 无法序列化进路由参数/savedStateHandle）。S10 点「预览」写入，S30 组合期读取；
- * 生命周期 = 再点预览覆盖 / S10 退出时置空（RouteScreen onDispose）。
- */
+/** 预览在内存中保存算路快照。路线条件变化后立即撤销该快照。 */
 object RoutePreviewStore {
     data class StopSnapshot(val name: String, val lat: Double, val lng: Double, val colorArgb: Int? = null)
 
-    data class Snapshot(
+    class Snapshot(
         val mode: TravelMode,
         val schemes: List<RouteScheme>,
         val selectedIndex: Int,
@@ -88,8 +88,7 @@ object RoutePreviewStore {
         val waypoints: List<StopSnapshot> = emptyList(),
     )
 
-    @Volatile
-    var snapshot: Snapshot? = null
+    internal val snapshot = kotlinx.coroutines.flow.MutableStateFlow<Snapshot?>(null)
 }
 
 private val SHEET_COLLAPSED = 200.dp
@@ -105,11 +104,11 @@ private fun modeLabel(mode: TravelMode): String = when (mode) {
 /** S30 路线预览（决策 #96–#99）：窄顶栏 + 大部地图 + 底部两态拖动弹层；分段画线像百度地图 App。 */
 @Composable
 fun RoutePreviewScreen(onClose: () -> Unit) {
-    val context = LocalContext.current
-    val snap = remember { RoutePreviewStore.snapshot }
+    val snap by RoutePreviewStore.snapshot.collectAsStateWithLifecycle()
 
     Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-        if (snap == null) {
+        val current = snap
+        if (current == null) {
             // 进程被杀恢复 / 异常入口：快照为空（§7.3 边界）
             Column(
                 modifier = Modifier.align(Alignment.Center).padding(24.dp),
@@ -136,7 +135,7 @@ fun RoutePreviewScreen(onClose: () -> Unit) {
                 )
             }
         } else {
-            PreviewContent(snap = snap, onClose = onClose)
+            androidx.compose.runtime.key(current) { PreviewContent(snap = current, onClose = onClose) }
         }
     }
 }
@@ -332,9 +331,12 @@ private fun PreviewSheet(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .pointerInput(Unit) {
+                    .pointerInput(maxPx, collapsedPx) {
                         detectDragGestures(
-                            onDragStart = { dragging = true },
+                            onDragStart = {
+                                dragPx = if (expanded) maxPx - collapsedPx else 0f
+                                dragging = true
+                            },
                             onDrag = { change, amount ->
                                 dragPx -= amount.y // 上拉（y 负增量）= 增高
                                 change.consume()
@@ -355,11 +357,16 @@ private fun PreviewSheet(
                 Box(
                     modifier = Modifier
                         .padding(top = 8.dp)
-                        .size(width = 40.dp, height = 4.dp)
-                        .clip(RoundedCornerShape(2.dp))
-                        .background(MaterialTheme.colorScheme.outlineVariant)
-                        .clickable { expanded = !expanded },
-                )
+                        .clickable(role = Role.Button) { expanded = !expanded }
+                        .padding(horizontal = 18.dp, vertical = 4.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = if (expanded) "收起分段详情" else "展开分段详情",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
                 Text(
                     text = "全程 ${durationText(scheme.durationSec)}",
                     fontSize = 26.sp,
@@ -373,27 +380,22 @@ private fun PreviewSheet(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(top = 8.dp),
                 )
-                if (schemeCount > 1) {
+                if (schemeCount > 0) {
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(2.dp),
-                        modifier = Modifier.padding(top = 6.dp, bottom = 8.dp),
+                        modifier = Modifier.padding(top = 6.dp, bottom = 8.dp).selectableGroup(),
                     ) {
                         repeat(schemeCount) { i ->
                             val isSel = i == selected
-                            // 28dp 外扩热区（6-8dp 圆点太小，真机 input tap/手指都难点中——2026-11-15 真机教训）
-                            Box(
+                            Text(
+                                text = "方案 ${i + 1}",
+                                fontSize = 12.sp,
+                                color = if (isSel) Primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Normal,
                                 modifier = Modifier
-                                    .size(28.dp)
-                                    .clickable { onSelectScheme(i) },
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(if (isSel) 8.dp else 6.dp)
-                                        .clip(CircleShape)
-                                        .background(if (isSel) Primary else MaterialTheme.colorScheme.outlineVariant),
-                                )
-                            }
+                                    .selectable(selected = isSel, role = Role.RadioButton) { onSelectScheme(i) }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                            )
                         }
                     }
                 } else {

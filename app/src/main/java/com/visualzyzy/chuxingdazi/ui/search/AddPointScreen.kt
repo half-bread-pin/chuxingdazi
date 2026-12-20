@@ -1,10 +1,9 @@
 package com.visualzyzy.chuxingdazi.ui.search
 
-import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -13,6 +12,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -20,20 +20,22 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -44,10 +46,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -59,6 +64,8 @@ import com.visualzyzy.chuxingdazi.ui.common.IconPickerDialog
 import com.visualzyzy.chuxingdazi.ui.common.NewCategoryDialog
 import com.visualzyzy.chuxingdazi.ui.common.PlaceIconRow
 import com.visualzyzy.chuxingdazi.ui.common.categoryRowScrollTargetPx
+import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 
@@ -81,17 +88,33 @@ fun AddPointScreen(
     onPickDraftColor: (initialHex: String) -> Unit,
     onClose: () -> Unit,
     onAdded: (coords: DoubleArray) -> Unit,
+    onOpenExisting: (String) -> Unit = {},
 ) {
-    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
 
     val categories by viewModel.categories.collectAsStateWithLifecycle()
     val allLists by viewModel.allLists.collectAsStateWithLifecycle()
+    val places by viewModel.places.collectAsStateWithLifecycle()
+    // places 未订阅前只有占位空列表；收到过实际点位数据后才以该流作为重复状态准绳。
+    var placesLoaded by remember { mutableStateOf(false) }
+    LaunchedEffect(places) {
+        if (places.isNotEmpty()) placesLoaded = true
+    }
+    val draftId = rememberSaveable { UUID.randomUUID().toString() }
+    val pointSave by viewModel.pointSave.collectAsStateWithLifecycle()
+    val result = pointSave?.takeIf { it.first == draftId }?.second
+    val saving = result == SearchPointSave.Saving
+    val saved = result as? SearchPointSave.Saved
 
     var addCategoryId by rememberSaveable { mutableStateOf("other") }
-    val addListIds = remember { mutableStateOf(setOf<String>()) }
+    var addListIds by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
+    var listNamesAtSave by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
     var addNameInput by rememberSaveable { mutableStateOf(presetName) }
+    val effectiveName = effectivePlaceName(addNameInput, item.name)
+    // 只按当前草稿的有效名称判断旧重复结论是否仍适用，不改写 ViewModel 的落库状态。
+    val applicableExisting = (result as? SearchPointSave.Existing)
+        ?.takeIf { it.appliesTo(effectiveName) }
     var addNoteInput by rememberSaveable { mutableStateOf("") }
     // 分类模板字段值跨 S18 调色往返恢复（Bundle 存扁平 k-v 列表）
     val addFieldInputs = rememberSaveable(
@@ -110,13 +133,23 @@ fun AddPointScreen(
     ) { mutableStateOf(mutableMapOf<String, String>()) }
     // 点位自定义字段 schema（字段模板升级 §3.2）：新建态存表单状态，随保存同事务落库（JSON 字符串可直接 saveable）
     var addCustomSchema by rememberSaveable { mutableStateOf("[]") }
-    var addIconKey by remember { mutableStateOf<String?>(null) }
+    var addIconKey by rememberSaveable { mutableStateOf<String?>(null) }
     var showIconPicker by remember { mutableStateOf(false) }
     var showNewCategoryDialog by rememberSaveable { mutableStateOf(false) }
     var showNewListDialog by remember { mutableStateOf(false) }
+    var creatingCategory by remember { mutableStateOf(false) }
+    var categoryCreateError by remember { mutableStateOf<String?>(null) }
+    var creationFeedback by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
+    val returnToMap = { place: com.visualzyzy.chuxingdazi.data.db.entity.PlaceEntity ->
+        onAdded(doubleArrayOf(place.lat, place.lng))
+    }
+    BackHandler(enabled = saving || saved != null) { saved?.place?.let(returnToMap) }
 
     // 切换分类 → 图标重置为跟随新分类（图标语义跟分类走，与 S06 一致）
-    LaunchedEffect(addCategoryId) { addIconKey = null }
+    fun selectCategory(id: String) {
+        if (id != addCategoryId) addIconKey = null
+        addCategoryId = id
+    }
     val addTargetCategory = categories.firstOrNull { it.id == addCategoryId }
 
     // 分类横排（默认选中「其他」在行末屏外）→ 首次加载后把选中项滚进视野
@@ -149,6 +182,27 @@ fun AddPointScreen(
         }
     }
 
+    val submit: (Set<String>) -> Unit = { confirmedSimilarIds ->
+        val selectedNames = allLists.filter { it.id in addListIds }.flatMap { listOf(it.id, it.name) }
+        listNamesAtSave = ArrayList(selectedNames)
+        viewModel.addSingle(
+            draftId = draftId,
+            item = item,
+            categoryId = addCategoryId,
+            listIds = addListIds.toSet(),
+            customName = addNameInput,
+            note = addNoteInput,
+            iconKey = addIconKey,
+            fieldValuesJson = FieldValuesCodec.fromTextInputs(
+                addTargetCategory?.let { FieldSchemaCodec.decode(it.fieldSchema) }.orEmpty() +
+                    FieldSchemaCodec.decode(addCustomSchema),
+                addFieldInputs.value,
+            ),
+            customSchemaJson = addCustomSchema,
+            confirmedSimilarIds = confirmedSimilarIds,
+        )
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -164,21 +218,42 @@ fun AddPointScreen(
                 .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(
-                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                contentDescription = "返回",
-                modifier = Modifier
-                    .size(26.dp)
-                    .clickable(onClick = onClose),
-            )
+            IconButton(enabled = !saving, onClick = { if (saved != null) returnToMap(saved.place) else onClose() }) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回")
+            }
             Spacer(modifier = Modifier.width(10.dp))
             Text(
                 text = "添加点位",
                 fontSize = 17.sp,
                 fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.semantics { heading() },
             )
         }
         Spacer(modifier = Modifier.height(4.dp))
+
+        if (saving || saved != null) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (saving) {
+                    Text("正在保存并核对点位及清单…", modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                } else if (saved != null) {
+                    Text("点位已保存 · ${saved.place.name}", modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                    saved.place.address?.let { Text(it) }
+                    val names = listNamesAtSave.chunked(2).associate { (id, name) -> id to name }
+                    saved.memberships.forEach { (id, membership) ->
+                        val name = allLists.firstOrNull { it.id == id }?.name ?: names[id] ?: "原所选清单"
+                        Text("$name · ${membership.label}")
+                    }
+                    if (!saved.complete) {
+                        Button(onClick = { viewModel.retryMemberships(draftId, saved) }) { Text("重查并补加清单") }
+                    }
+                    Button(onClick = { returnToMap(saved.place) }) { Text("返回地图核对") }
+                }
+            }
+            return
+        }
 
         Column(
             modifier = Modifier
@@ -200,19 +275,13 @@ fun AddPointScreen(
                         text = item.name.ifBlank { "为该位置添加标记" },
                         fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
                     )
-                    val addrLine = item.address?.takeIf { it.isNotBlank() }
-                        ?: listOfNotNull(item.district, item.city)
-                            .joinToString("").takeIf { it.isNotBlank() }
+                    val addrLine = listOfNotNull(item.city, item.district, item.address).distinct().joinToString(" · ")
                     if (!addrLine.isNullOrBlank()) {
                         Text(
                             text = addrLine,
                             fontSize = 11.5.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
@@ -224,6 +293,7 @@ fun AddPointScreen(
                 value = addNameInput,
                 onValueChange = { addNameInput = com.visualzyzy.chuxingdazi.ui.common.NameLimit.clamp(it) },
                 singleLine = true,
+                label = { Text("地点名称（选填）") },
                 placeholder = { Text("给这个地点起个名字（选填）", fontSize = 13.sp) },
                 shape = RoundedCornerShape(13.dp),
                 modifier = Modifier.fillMaxWidth(),
@@ -236,8 +306,11 @@ fun AddPointScreen(
             CategorySelectorRow(
                 categories = categories,
                 selectedId = addCategoryId,
-                onSelect = { addCategoryId = it },
-                onNewCategory = { showNewCategoryDialog = true },
+                onSelect = ::selectCategory,
+                onNewCategory = {
+                    categoryCreateError = null
+                    showNewCategoryDialog = true
+                },
                 scrollState = categoryScrollState,
             )
             Spacer(modifier = Modifier.height(12.dp))
@@ -297,12 +370,11 @@ fun AddPointScreen(
             Spacer(modifier = Modifier.height(12.dp))
 
             // 备注
-            Text(text = "备注", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Spacer(modifier = Modifier.height(4.dp))
             OutlinedTextField(
                 value = addNoteInput,
                 onValueChange = { addNoteInput = it },
                 shape = RoundedCornerShape(11.dp),
+                label = { Text("备注（选填）") },
                 placeholder = { Text("想记点什么都可以（选填）", fontSize = 12.sp) },
                 modifier = Modifier
                     .fillMaxWidth()
@@ -318,7 +390,7 @@ fun AddPointScreen(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 allLists.forEach { list ->
-                    val selected = list.id in addListIds.value
+                    val selected = list.id in addListIds
                     Text(
                         text = list.name,
                         fontSize = 12.5.sp,
@@ -332,12 +404,9 @@ fun AddPointScreen(
                                     MaterialTheme.colorScheme.surfaceVariant
                                 },
                             )
-                            .clickable {
-                                addListIds.value = if (selected) {
-                                    addListIds.value - list.id
-                                } else {
-                                    addListIds.value + list.id
-                                }
+                            .heightIn(min = 48.dp)
+                            .toggleable(value = selected, role = Role.Checkbox) { checked ->
+                                addListIds = ArrayList(if (checked) addListIds + list.id else addListIds - list.id)
                             }
                             .padding(horizontal = 14.dp, vertical = 8.dp),
                     )
@@ -349,75 +418,69 @@ fun AddPointScreen(
                     modifier = Modifier
                         .clip(RoundedCornerShape(8.dp))
                         .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.08f))
-                        .clickable { showNewListDialog = true }
+                        .heightIn(min = 48.dp)
+                        .clickable(role = Role.Button) { showNewListDialog = true }
                         .padding(horizontal = 14.dp, vertical = 8.dp),
                 )
             }
             Spacer(modifier = Modifier.height(16.dp))
 
-            // 取消 / 确认添加（原浮层同款按钮行）
+            creationFeedback.forEach { Text(it) }
+            if (result is SearchPointSave.Failed) {
+                Text(result.message, color = MaterialTheme.colorScheme.error, modifier = Modifier.semantics {
+                    liveRegion = LiveRegionMode.Polite
+                })
+            }
+            // 旧重复结论适用于当前有效名称时即生效；places 流尚未加载时回退命中的点位快照，
+            // 流已加载后以最新列表为准，命中点位被外部删除则不再视为重复（提交时由 ViewModel 重新查重兜底）。
+            val currentExisting = applicableExisting?.place?.let { observed ->
+                if (placesLoaded) places.firstOrNull { it.id == observed.id } else observed
+            }
+            if (currentExisting != null) {
+                Text("已在点位库中 · ${currentExisting.name}", modifier = Modifier.semantics {
+                    liveRegion = LiveRegionMode.Polite
+                })
+                currentExisting.address?.let { Text(it) }
+                TextButton(onClick = { onOpenExisting(currentExisting.id) }) { Text("查看已有点位") }
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant,
-                    modifier = Modifier
-                        .width(92.dp)
-                        .height(46.dp)
-                        .clickable(onClick = onClose),
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Text(
-                            text = "取消",
-                            fontSize = 15.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
+                TextButton(onClick = onClose) { Text("取消") }
                 Spacer(modifier = Modifier.width(10.dp))
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(46.dp)
-                        .background(MaterialTheme.colorScheme.primary, RoundedCornerShape(14.dp))
-                        .clickable {
-                            viewModel.addSingle(
-                                item,
-                                addCategoryId,
-                                addListIds.value,
-                                addNameInput,
-                                addNoteInput,
-                                iconKey = addIconKey,
-                                // 字段模板升级 §3.1：自定义字段（p_ 前缀）的值也要编码落库
-                                fieldValuesJson = FieldValuesCodec.fromTextInputs(
-                                    addTargetCategory?.let { FieldSchemaCodec.decode(it.fieldSchema) }.orEmpty() +
-                                        com.visualzyzy.chuxingdazi.data.model.FieldSchemaCodec.decode(addCustomSchema),
-                                    addFieldInputs.value,
-                                ),
-                                customSchemaJson = addCustomSchema,
-                                onFieldConflict = { message ->
-                                    Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
-                                },
-                            ) { added, coords ->
-                                if (added > 0) {
-                                    Toast.makeText(context, "已添加到点位库", Toast.LENGTH_SHORT).show()
-                                    onAdded(coords)
-                                } else {
-                                    Toast.makeText(context, "这个地点已经在库里了", Toast.LENGTH_SHORT).show()
-                                }
-                            }
-                        },
-                    contentAlignment = Alignment.Center,
+                Button(
+                    modifier = Modifier.weight(1f),
+                    enabled = item.lat != null && item.lng != null && addTargetCategory != null && currentExisting == null,
+                    onClick = { submit(emptySet()) },
                 ) {
-                    Text(
-                        text = "确认添加",
-                        color = Color.White,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
+                    Text("确认添加")
                 }
             }
             Spacer(modifier = Modifier.height(14.dp))
         }
+    }
+
+    if (result is SearchPointSave.ConfirmSimilar) {
+        val dismiss = { viewModel.dismissSaveMessage(draftId) }
+        AlertDialog(
+            onDismissRequest = dismiss,
+            title = { Text("核对同名或附近点位") },
+            text = {
+                Column(Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState())) {
+                    Text("请核对地点和地址。")
+                    result.places.forEach { place ->
+                        val address = place.address ?: place.city ?: "暂无地址"
+                        Text("${place.name} · $address", modifier = Modifier.padding(top = 8.dp))
+                        TextButton(onClick = {
+                            dismiss()
+                            onOpenExisting(place.id)
+                        }) { Text("查看 ${place.name}") }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { submit(result.places.map { it.id }.toSet()) }) { Text("确认是不同地点，添加") }
+            },
+            dismissButton = { TextButton(onClick = dismiss) { Text("返回核对") } },
+        )
     }
 
     if (showIconPicker) {
@@ -437,58 +500,91 @@ fun AddPointScreen(
         NewCategoryDialog(
             onDismiss = { showNewCategoryDialog = false },
             onCreate = { name, iconKey, color ->
-                scope.launch {
-                    viewModel.createCategory(name, iconKey, color)?.let { created ->
-                        addCategoryId = created.id // 新分类自动选中（与 S06 同行为）
-                        showNewCategoryDialog = false
-                        pendingScrollToEnd = true
-                    } ?: Toast.makeText(context, "已有同名分类", Toast.LENGTH_SHORT).show()
+                if (!creatingCategory) {
+                    creatingCategory = true
+                    categoryCreateError = null
+                    scope.launch {
+                        try {
+                            val created = viewModel.createCategory(name, iconKey, color)
+                            if (created == null) {
+                                categoryCreateError = "已有同名分类"
+                            } else {
+                                selectCategory(created.id)
+                                creationFeedback = ArrayList(creationFeedback + "已创建分类「${created.name}」")
+                                showNewCategoryDialog = false
+                                pendingScrollToEnd = true
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            categoryCreateError = "未能创建分类，请重试"
+                        } finally {
+                            creatingCategory = false
+                        }
+                    }
                 }
             },
             onPickCustomColor = { currentHex -> onPickDraftColor(currentHex) },
             pendingCustomColor = pendingCustomColor,
             onConsumeCustomColor = { pendingCustomColor = null },
+            creationNotice = "创建后立即保存分类，取消添加点位时分类仍会保留。",
+            createError = categoryCreateError,
+            creating = creatingCategory,
         )
     }
 
     if (showNewListDialog) {
         var newListName by remember { mutableStateOf("") }
+        var creatingList by remember { mutableStateOf(false) }
+        var listCreateError by remember { mutableStateOf<String?>(null) }
         AlertDialog(
-            onDismissRequest = { showNewListDialog = false },
+            onDismissRequest = { if (!creatingList) showNewListDialog = false },
             title = { Text(text = "新建清单") },
             text = {
-                OutlinedTextField(
-                    value = newListName,
-                    onValueChange = { newListName = com.visualzyzy.chuxingdazi.ui.common.NameLimit.clamp(it) },
-                    singleLine = true,
-                    placeholder = { Text("例：杭州必吃") },
-                )
+                Column {
+                    Text("创建后立即保存清单，取消添加点位时清单仍会保留。")
+                    OutlinedTextField(
+                        value = newListName,
+                        onValueChange = {
+                            newListName = com.visualzyzy.chuxingdazi.ui.common.NameLimit.clamp(it)
+                            listCreateError = null
+                        },
+                        singleLine = true,
+                        label = { Text("清单名称") },
+                        enabled = !creatingList,
+                        isError = listCreateError != null,
+                    )
+                    listCreateError?.let { Text(it, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
+                }
             },
             confirmButton = {
-                Text(
-                    text = "创建",
-                    color = if (newListName.isNotBlank()) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.outline
-                    },
-                    modifier = Modifier.clickable {
-                        if (newListName.isNotBlank()) {
-                            scope.launch {
-                                viewModel.createList(newListName)?.let { list ->
-                                    addListIds.value = addListIds.value + list.id
+                TextButton(enabled = newListName.isNotBlank() && !creatingList, onClick = {
+                    if (!creatingList) {
+                        creatingList = true
+                        listCreateError = null
+                        scope.launch {
+                            try {
+                                val list = viewModel.createList(newListName)
+                                if (list == null) {
+                                    listCreateError = "已有同名清单"
+                                } else {
+                                    addListIds = ArrayList(addListIds + list.id)
+                                    creationFeedback = ArrayList(creationFeedback + "已创建清单「${list.name}」")
+                                    showNewListDialog = false
                                 }
-                                showNewListDialog = false
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                                listCreateError = "未能创建清单，请重试"
+                            } finally {
+                                creatingList = false
                             }
                         }
-                    }.padding(8.dp),
-                )
+                    }
+                }) { Text(if (creatingList) "创建中…" else "创建") }
             },
             dismissButton = {
-                Text(
-                    text = "取消",
-                    modifier = Modifier.clickable { showNewListDialog = false }.padding(8.dp),
-                )
+                TextButton(enabled = !creatingList, onClick = { showNewListDialog = false }) { Text("取消") }
             },
         )
     }

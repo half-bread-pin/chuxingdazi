@@ -10,6 +10,7 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.core.view.ViewCompat
 import androidx.fragment.app.FragmentActivity
 import com.tencent.navix.api.NavigatorZygote
 import com.tencent.navix.api.config.SimulatorConfig
@@ -47,6 +48,9 @@ class NavGuideActivity : FragmentActivity() {
     private var observer: BaseNavigatorObserver<*, *>? = null
     private var geoObserver: com.tencent.navix.api.location.GeoLocationObserver? = null
     private var waitingOverlay: View? = null
+    private var waitingTitle: TextView? = null
+    private var waitingText: TextView? = null
+    private var previousImportance = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
     private var ttsPlayer: NavixSystemTtsPlayer? = null
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
 
@@ -57,11 +61,11 @@ class NavGuideActivity : FragmentActivity() {
 
     private fun onGuideStartFail(routeId: String?, fail: NavNavigationStartFail?) {
         runOnUiThread {
-            android.widget.Toast.makeText(
-                this@NavGuideActivity,
-                "导航启动失败，请返回重试",
-                android.widget.Toast.LENGTH_SHORT,
-            ).show()
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            waitingTitle?.text = "导航启动失败"
+            waitingText?.text = "请返回路线后重试，或选择其他导航方式。"
+            waitingOverlay?.visibility = View.VISIBLE
+            naviView?.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         }
     }
 
@@ -116,18 +120,20 @@ class NavGuideActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        showGuideWaiting("正在准备应用内导航", ::exitNavi)
         NaviSdk.ensureInit(
             this,
             onReady = { setupNavi() },
-            onFail = { msg -> runOnUiThread { showDiagnostic(RuntimeException(msg)) } },
+            onFail = { runOnUiThread { showDiagnostic() } },
         )
     }
 
     private fun setupNavi() {
+        if (isFinishing || isDestroyed) return
         val naviMode = NaviSdk.pendingTravelMode
         val nav = NaviSdk.navigator(this, naviMode)
         if (nav == null) {
-            showDiagnostic(RuntimeException("导航引擎未就绪（navigator=null）"))
+            showDiagnostic()
             return
         }
         navigator = nav
@@ -149,15 +155,15 @@ class NavGuideActivity : FragmentActivity() {
                     .also { it.addViewLayer(com.tencent.navix.ui.NavigatorLayerViewRide(this)) }
             }
         } catch (e: Throwable) {
-            showDiagnostic(e)
+            showDiagnostic()
             return
         }
         if (root == null) {
-            showDiagnostic(RuntimeException("SDK 未给出导航视图"))
+            showDiagnostic()
             return
         }
         val view = root as? android.view.View ?: run {
-            showDiagnostic(RuntimeException("导航视图类型异常"))
+            showDiagnostic()
             return
         }
         layerRoot = root
@@ -190,6 +196,7 @@ class NavGuideActivity : FragmentActivity() {
             geoObserver = object : com.tencent.navix.api.location.GeoLocationObserver() {}
             locApi.addLocationObserver(geoObserver!!, 1000)
         }
+        previousImportance = view.importantForAccessibility
         waitingOverlay = buildWaitingOverlay()
         runCatching {
             (findViewById<ViewGroup>(android.R.id.content))?.addView(
@@ -199,6 +206,7 @@ class NavGuideActivity : FragmentActivity() {
                     ViewGroup.LayoutParams.MATCH_PARENT,
                 ),
             )
+            if (waitingOverlay?.parent != null) view.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         }
         // bindView 后再 startNavigation（算路在 RouteScreen 已完成，routeId 挂 NaviSdk）。
         // （2026-11-20 深夜页内算路实验已回退：序列与 non-motor tick 崩溃无关——六连
@@ -210,14 +218,17 @@ class NavGuideActivity : FragmentActivity() {
                 // E7 姿势：startNavigation 前显式关闭模拟器（非模拟路径标准动作）
                 if (!NaviSdk.simulateEnabled) nav.simulator().setEnable(false)
                 nav.startNavigation(routeId)
+            } else {
+                onGuideStartFail(null, null)
             }
-        }
+        }.onFailure { onGuideStartFail(routeId, null) }
     }
 
     private fun hideWaitingOverlay() {
         val overlay = waitingOverlay ?: return
         if (overlay.visibility == View.VISIBLE) {
             overlay.visibility = View.GONE
+            naviView?.importantForAccessibility = previousImportance
         }
     }
 
@@ -227,6 +238,8 @@ class NavGuideActivity : FragmentActivity() {
         fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
         return FrameLayout(this).apply {
             setBackgroundColor(scrim)
+            setOnTouchListener { _, _ -> true }
+            ViewCompat.setAccessibilityPaneTitle(this, "导航准备")
             val card = LinearLayout(this@NavGuideActivity).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER_HORIZONTAL
@@ -238,6 +251,9 @@ class NavGuideActivity : FragmentActivity() {
             }
             card.addView(
                 TextView(this@NavGuideActivity).apply {
+                    waitingTitle = this
+                    ViewCompat.setAccessibilityHeading(this, true)
+                    accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
                     text = "正在等待定位"
                     setTextColor(Color.WHITE)
                     textSize = 17f
@@ -251,6 +267,7 @@ class NavGuideActivity : FragmentActivity() {
             )
             card.addView(
                 TextView(this@NavGuideActivity).apply {
+                    waitingText = this
                     text = "定位成功后开始引导播报\n室内或信号弱时可能较慢"
                     setTextColor(Color.argb(255, 0xA6, 0xAF, 0xBC))
                     textSize = 13f
@@ -266,6 +283,7 @@ class NavGuideActivity : FragmentActivity() {
             card.addView(
                 Button(this@NavGuideActivity).apply {
                     text = "返回路线"
+                    minimumHeight = dp(48)
                     setTextColor(Color.WHITE)
                     textSize = 15f
                     isAllCaps = false
@@ -291,44 +309,7 @@ class NavGuideActivity : FragmentActivity() {
         }
     }
 
-    private fun showDiagnostic(e: Throwable) {
-        // 把完整异常栈写进 logcat（取证用；SDK 内部吞栈，logcat 里搜不到）
-        android.util.Log.e(
-            "NaviDiag",
-            "guide setup failed. init=${NaviSdk.initMessage}",
-            e,
-        )
-        val info = TextView(this).apply {
-            setTextColor(Color.WHITE)
-            textSize = 13f
-            setPadding(48, 140, 48, 40)
-            setText(
-                buildString {
-                    appendLine("应用内导航暂时不可用")
-                    appendLine()
-                    appendLine("导航视图初始化失败，请返回后选择「腾讯地图 App」等跳转方式。")
-                    appendLine()
-                    appendLine("——诊断信息——")
-                    appendLine("init=${NaviSdk.initMessage}")
-                    appendLine("${e.javaClass.simpleName}: ${e.message}")
-                },
-            )
-        }
-        val back = TextView(this).apply {
-            setTextColor(Color.WHITE)
-            textSize = 15f
-            setText("返 回")
-            setPadding(48, 40, 48, 40)
-            setOnClickListener { finish() }
-        }
-        setContentView(
-            android.widget.LinearLayout(this).apply {
-                orientation = android.widget.LinearLayout.VERTICAL
-                addView(info)
-                addView(back)
-            },
-        )
-    }
+    private fun showDiagnostic() = showGuideFailure("应用内导航暂时不可用", ::exitNavi)
 
     override fun onResume() {
         super.onResume()

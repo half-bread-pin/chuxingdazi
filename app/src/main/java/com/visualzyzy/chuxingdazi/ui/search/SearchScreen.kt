@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -26,9 +27,11 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -41,6 +44,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -111,13 +119,7 @@ fun SearchScreen(
                     .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(
-                    imageVector = Icons.Filled.ArrowBack,
-                    contentDescription = "返回",
-                    modifier = Modifier
-                        .size(26.dp)
-                        .clickable(onClick = onClose),
-                )
+                IconButton(onClick = onClose) { Icon(Icons.Filled.ArrowBack, "返回地图") }
                 Spacer(modifier = Modifier.width(10.dp))
                 OutlinedTextField(
                     value = viewModel.query,
@@ -125,27 +127,17 @@ fun SearchScreen(
                     singleLine = true,
                     shape = RoundedCornerShape(13.dp),
                     placeholder = { Text("搜索地点、商户", fontSize = 14.sp) },
+                    label = { Text("搜索地点、商户") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
                     trailingIcon = {
                         if (viewModel.query.isNotBlank()) {
-                            Icon(
-                                imageVector = Icons.Filled.Close,
-                                contentDescription = "清除",
-                                modifier = Modifier.clickable {
-                                    viewModel.onQueryChange("")
-                                },
-                            )
+                            IconButton(onClick = viewModel::clearQuery) { Icon(Icons.Filled.Close, "清除搜索词") }
                         }
                     },
                     modifier = Modifier.weight(1f),
                 )
                 Spacer(modifier = Modifier.width(10.dp))
-                Text(
-                    text = "取消",
-                    fontSize = 15.sp,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.clickable(onClick = onClose),
-                )
+                TextButton(onClick = onClose) { Text("取消") }
             }
 
             // 最近搜索 chips（§6 S05 布局 2，最多 5 个）
@@ -162,21 +154,12 @@ fun SearchScreen(
                         text = "最近搜索",
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(1f).semantics { heading() },
                     )
                     val hasHistory = recent.isNotEmpty()
-                    Icon(
-                        imageVector = Icons.Filled.Delete,
-                        contentDescription = if (hasHistory) "清空搜索历史" else "暂无搜索历史",
-                        tint = if (hasHistory) {
-                            Color(0xFFE5484D)
-                        } else {
-                            MaterialTheme.colorScheme.outlineVariant
-                        },
-                        modifier = Modifier
-                            .size(16.dp)
-                            .clickable(enabled = hasHistory) { showClearHistoryDialog = true },
-                    )
+                    IconButton(enabled = hasHistory, onClick = { showClearHistoryDialog = true }) {
+                        Icon(Icons.Filled.Delete, "清空搜索历史")
+                    }
                 }
                 Spacer(modifier = Modifier.height(6.dp))
                 if (recent.isNotEmpty()) {
@@ -195,7 +178,8 @@ fun SearchScreen(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(8.dp))
                                     .background(MaterialTheme.colorScheme.surfaceVariant)
-                                    .clickable { viewModel.onQueryChange(keyword) }
+                                    .heightIn(min = 48.dp)
+                                    .clickable(role = Role.Button) { viewModel.onQueryChange(keyword) }
                                     .padding(horizontal = 12.dp, vertical = 7.dp),
                             )
                         }
@@ -275,19 +259,23 @@ fun SearchScreen(
                         text = "搜索结果",
                         fontSize = 13.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(1f).semantics { heading() },
                     )
                     if (requestRejected) {
-                        Text(
-                            text = "请求失败，点此重试",
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.clickable { viewModel.retry() },
-                        )
+                        TextButton(onClick = viewModel::retry) { Text("重试搜索") }
                     }
                 }
 
                 val currentRows = rows.orEmpty()
+                val state = when {
+                    searching -> "正在搜索并核对点位库…"
+                    requestRejected -> "搜索失败，请重试。"
+                    currentRows.isEmpty() -> "没有找到结果，请尝试其他关键词。"
+                    currentRows.none { it.hasCoords } -> "只有联想词，请选择词语继续搜索。"
+                    else -> "找到 ${currentRows.count { it.hasCoords }} 个地点"
+                }
+                Text(state, modifier = Modifier.padding(horizontal = 16.dp)
+                    .semantics { liveRegion = LiveRegionMode.Polite })
                 if (currentRows.isEmpty() && !searching && !requestRejected) {
                     // 空态（§6 S05 边界）
                     Column(
@@ -296,15 +284,7 @@ fun SearchScreen(
                             .padding(top = 80.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
-                        Text(text = "🗺️", fontSize = 40.sp)
-                        Spacer(modifier = Modifier.height(12.dp))
-                        Text(
-                            text = "没找到这个地点，试试换个关键词，\n或直接在地图上长按添加",
-                            fontSize = 13.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                            lineHeight = 20.sp,
-                        )
+                        TextButton(onClick = onClose) { Text("返回地图") }
                     }
                 } else {
                     LazyColumn(modifier = Modifier.weight(1f)) {
@@ -324,12 +304,8 @@ fun SearchScreen(
                             val row = currentRows[index]
                             SearchResultRowView(
                                 row = row,
-                                // 2026-11-19：多选取消——整行点击 = 打开 S05b 详情（与行尾小眼睛同目标）
-                                onOpen = {
-                                    if (row.item.lat != null && row.item.lng != null) {
-                                        onOpenPreview(row.item)
-                                    }
-                                },
+                                onOpen = { onOpenPreview(row.item) },
+                                onSuggestion = { viewModel.onQueryChange(row.item.name) },
                             )
                         }
                     }
@@ -372,16 +348,17 @@ private fun parseCategoryColorSafe(hex: String?): Color =
 
 @Composable
 private fun SearchResultRowView(
-    row: com.visualzyzy.chuxingdazi.ui.search.SearchResultRow,
+    row: SearchResultRow,
     onOpen: () -> Unit,
+    onSuggestion: () -> Unit,
 ) {
     val item: SuggestionItem = row.item
-    // 第十六轮：无坐标联想词行 = 灰化 + 「搜索联想词」标签，不可打开
     val suggestionOnly = !row.hasCoords
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(enabled = !suggestionOnly, onClick = onOpen)
+            .heightIn(min = 48.dp)
+            .clickable(role = Role.Button, onClick = if (suggestionOnly) onSuggestion else onOpen)
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -390,75 +367,24 @@ private fun SearchResultRowView(
                 text = item.name,
                 fontSize = 14.sp,
                 fontWeight = FontWeight(600),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
             )
             Spacer(modifier = Modifier.height(2.dp))
-            if (suggestionOnly) {
-                // 第十六轮：没有稳定坐标的联想词不再留一行孤立的点——明示身份
-                Text(
-                    text = "搜索联想词",
-                    fontSize = 10.5.sp,
-                    color = MaterialTheme.colorScheme.outline,
-                )
-            } else if (row.nearMiss && !row.inLibrary) {
-                // 第十六轮软提示：坐标很近但名称不同——提醒可能的重复点
-                Text(
-                    text = "附近 5 米内已有点位，可能是同一处",
-                    fontSize = 10.5.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            } else {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    val tagText = listOfNotNull(item.tag, item.district).joinToString(" · ")
-                    if (tagText.isNotBlank()) {
-                        Text(
-                            text = tagText,
-                            fontSize = 10.5.sp,
-                            color = Primary,
-                            maxLines = 1,
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                    }
-                    Text(
-                        text = item.address ?: item.city ?: "",
-                        fontSize = 11.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+            val address = listOfNotNull(item.city, item.district, item.address, item.tag).distinct().joinToString(" · ")
+            if (address.isNotBlank()) {
+                Text(address, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
+            if (suggestionOnly) Text("搜索联想词", fontSize = 11.sp)
+            if (row.inLibrary) Text("已在点位库中", fontSize = 11.sp)
+            if (row.nearMiss) Text("附近 5 米内已有点位", fontSize = 11.sp)
+            if (row.sameNameInResults) Text("有同名地点，请核对城市和地址", fontSize = 11.sp)
         }
-        Spacer(modifier = Modifier.width(8.dp))
-        if (row.inLibrary) {
-            // 已在库：灰字硬拦（§6 S05）+ 小眼睛仍可看详情
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = "已在库",
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.outline,
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Icon(
-                    imageVector = Icons.Filled.Visibility,
-                    contentDescription = "查看点位信息",
-                    tint = MaterialTheme.colorScheme.outline,
-                    modifier = Modifier
-                        .size(20.dp)
-                        .clickable(onClick = onOpen),
-                )
-            }
-        } else if (!suggestionOnly) {
-            // P67（2026-11-04）第四轮：行尾小眼睛 → 打开该结果的信息页（444.png 形态）
-            // 第十六轮：联想词行不显示小眼睛（无坐标可看）
+        if (!suggestionOnly) {
+            Spacer(modifier = Modifier.width(8.dp))
             Icon(
                 imageVector = Icons.Filled.Visibility,
-                contentDescription = "查看点位信息",
+                contentDescription = null,
                 tint = Primary,
-                modifier = Modifier
-                    .size(20.dp)
-                    .clickable(onClick = onOpen),
+                modifier = Modifier.size(20.dp),
             )
         }
     }

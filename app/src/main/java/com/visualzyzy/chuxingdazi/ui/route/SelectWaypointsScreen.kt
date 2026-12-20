@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -42,6 +43,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -74,6 +80,7 @@ fun SelectWaypointsScreen(
     val viewModel: SelectWaypointsViewModel = hiltViewModel()
     val places by viewModel.places.collectAsStateWithLifecycle()
     val selected by viewModel.selected.collectAsStateWithLifecycle()
+    val selectionIssue by viewModel.selectionIssue.collectAsStateWithLifecycle()
     val toastMsg by viewModel.toast.collectAsStateWithLifecycle()
     val categories by viewModel.categories.collectAsStateWithLifecycle()
     val categoriesById = remember(categories) { categories.associateBy { it.id } }
@@ -114,8 +121,8 @@ fun SelectWaypointsScreen(
         OrderingScreen(
             selected = selected,
             onBack = { ordering = false },
-            onMove = { from, to -> viewModel.move(from, to) },
-            onRemoveAt = { viewModel.removeAt(it) },
+            onMove = viewModel::move,
+            onRemoveAt = viewModel::removeAt,
             onTwoOpt = { viewModel.twoOpt() },
             onDone = commitAndDone,
         )
@@ -156,7 +163,7 @@ fun SelectWaypointsScreen(
                 fontSize = 13.5.sp,
                 color = MaterialTheme.colorScheme.primary,
                 fontWeight = FontWeight.Medium,
-                modifier = Modifier.clickable(enabled = selected.isNotEmpty(), onClick = commitAndDone),
+                modifier = Modifier.clickable(enabled = selected.isNotEmpty(), role = Role.Button, onClick = commitAndDone),
             )
         }
 
@@ -208,11 +215,21 @@ fun SelectWaypointsScreen(
 
         Spacer(modifier = Modifier.height(10.dp))
         Text(
-            text = "全部点位 · 已选 ${selected.size}",
+            text = "全部点位 · 已选 ${selected.size} / ${com.visualzyzy.chuxingdazi.ui.trip.DayRoute.MAX_WAYPOINTS}",
             fontSize = 11.5.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 16.dp),
         )
+        selectionIssue?.let {
+            Text(
+                text = it,
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.error,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp).semantics {
+                    liveRegion = LiveRegionMode.Polite
+                },
+            )
+        }
         Spacer(modifier = Modifier.height(4.dp))
 
         LazyColumn(
@@ -225,7 +242,7 @@ fun SelectWaypointsScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { viewModel.toggle(place) }
+                        .toggleable(value = isSel, role = Role.Checkbox) { viewModel.toggle(place, it) }
                         .padding(horizontal = 16.dp, vertical = 8.dp),
                 ) {
                     // 勾选框 = S28 添加浮层同款圆角方框（原圆形勾圈 + 「已选」角标一并换掉）
@@ -241,7 +258,8 @@ fun SelectWaypointsScreen(
                         contentAlignment = Alignment.Center,
                     ) {
                         if (isSel) {
-                            Text(text = "✓", fontSize = 13.sp, color = Color.White)
+                            Text(text = "✓", fontSize = 13.sp, color = Color.White,
+                                modifier = Modifier.clearAndSetSemantics { })
                         }
                     }
                     Spacer(modifier = Modifier.width(10.dp))
@@ -287,7 +305,7 @@ fun SelectWaypointsScreen(
                 .fillMaxWidth()
                 .padding(16.dp)
                 .navigationBarsPadding()
-                .height(46.dp)
+                .height(48.dp)
                 .background(
                     if (selected.isNotEmpty()) Primary else MaterialTheme.colorScheme.surfaceVariant,
                     RoundedCornerShape(14.dp),
@@ -314,15 +332,15 @@ fun SelectWaypointsScreen(
 private fun OrderingScreen(
     selected: List<com.visualzyzy.chuxingdazi.data.db.entity.PlaceEntity>,
     onBack: () -> Unit,
-    onMove: (Int, Int) -> Unit,
-    onRemoveAt: (Int) -> Unit,
+    onMove: (Int, Int, String?) -> Unit,
+    onRemoveAt: (Int, String) -> Unit,
     onTwoOpt: () -> Unit,
     onDone: () -> Unit,
 ) {
     // 长按拖拽排序（点位最多 15 个，一列纵排 + 位移交换即可）
     var dragIndex by remember { mutableStateOf(-1) }
     var dragOffsetY by remember { mutableFloatStateOf(0f) }
-    val rowHeightPx = with(LocalDensity.current) { 46.dp.toPx() }
+    val rowHeightPx = with(LocalDensity.current) { 48.dp.toPx() }
 
     Column(
         modifier = Modifier
@@ -362,7 +380,7 @@ private fun OrderingScreen(
         }
 
         Text(
-            text = "长按上下拖动调整顺序；点 × 可移除，需要增减点位请返回上一页",
+            text = "可长按拖动或逐行上移、下移。少绕路按直线距离调整，至少需要 3 个点。",
             fontSize = 11.5.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 16.dp),
@@ -388,8 +406,9 @@ private fun OrderingScreen(
                     Text(
                         text = "少绕路",
                         fontSize = 11.5.sp,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.clickable(onClick = onTwoOpt),
+                        color = if (selected.size >= 3) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.clickable(enabled = selected.size >= 3, role = Role.Button, onClick = onTwoOpt),
                     )
                 }
                 Spacer(modifier = Modifier.height(6.dp))
@@ -401,7 +420,7 @@ private fun OrderingScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(46.dp)
+                                .height(48.dp)
                                 .graphicsLayer {
                                     if (dragIndex == index) translationY = dragOffsetY
                                 }
@@ -415,12 +434,12 @@ private fun OrderingScreen(
                                             change.consume()
                                             dragOffsetY += amt.y
                                             while (dragOffsetY > rowHeightPx / 2 && dragIndex < selected.size - 1) {
-                                                onMove(dragIndex, dragIndex + 1)
+                                                onMove(dragIndex, dragIndex + 1, null)
                                                 dragIndex++
                                                 dragOffsetY -= rowHeightPx
                                             }
                                             while (dragOffsetY < -rowHeightPx / 2 && dragIndex > 0) {
-                                                onMove(dragIndex, dragIndex - 1)
+                                                onMove(dragIndex, dragIndex - 1, null)
                                                 dragIndex--
                                                 dragOffsetY += rowHeightPx
                                             }
@@ -458,18 +477,12 @@ private fun OrderingScreen(
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f),
                             )
-                            Text(
-                                text = "⠿",
-                                fontSize = 13.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            Text(
-                                text = "×",
-                                fontSize = 13.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier
-                                    .clickable { onRemoveAt(index) }
-                                    .padding(start = 8.dp),
+                            WaypointOrderActions(
+                                name = place.name,
+                                index = index,
+                                count = selected.size,
+                                onMove = { from, to -> onMove(from, to, place.id) },
+                                onRemove = { onRemoveAt(it, place.id) },
                             )
                         }
                         if (index < selected.size - 1) {

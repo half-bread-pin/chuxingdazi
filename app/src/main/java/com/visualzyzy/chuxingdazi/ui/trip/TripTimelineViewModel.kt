@@ -18,6 +18,7 @@ import com.visualzyzy.chuxingdazi.data.repo.PackingRepository
 import com.visualzyzy.chuxingdazi.data.repo.PlaceRepository
 import com.visualzyzy.chuxingdazi.data.repo.ScheduleNotFoundException
 import com.visualzyzy.chuxingdazi.data.repo.TripRepository
+import com.visualzyzy.chuxingdazi.data.repo.TripScheduleRange
 import com.visualzyzy.chuxingdazi.data.repo.VersionConflictException
 import dagger.hilt.android.lifecycle.HiltViewModel
 import java.time.LocalDate
@@ -36,6 +37,14 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+
+internal data class TripDateChange(
+    val tripId: String,
+    val tripVersion: Long,
+    val start: String,
+    val end: String,
+    val affected: List<ScheduleWithPlaceRow>,
+)
 
 /**
  * S14 行程时间轴。
@@ -57,8 +66,8 @@ class TripTimelineViewModel @Inject constructor(
     val tripPlaces = MutableStateFlow<List<PlaceEntity>>(emptyList())
 
     /** 全部点位（S25「＋添加」候选池，屏层过滤已在行程的）。 */
-    val allPlaces: StateFlow<List<PlaceEntity>> = placeRepository.observeAll()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val allPlaces: StateFlow<List<PlaceEntity>?> = placeRepository.observeAll()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
     val categoriesById: StateFlow<Map<String, CategoryEntity>> = categoryRepository.observeAll()
         .map { list -> list.associateBy { it.id } }
@@ -215,18 +224,20 @@ class TripTimelineViewModel @Inject constructor(
     }
 
     /** S25「＋添加」：把点位库里的点位加入本行程（进待安排池）。 */
-    fun addPlacesToTrip(placeIds: List<String>) {
+    fun addPlacesToTrip(placeIds: List<String>, onDone: ((String?) -> Unit)? = null) {
         if (placeIds.isEmpty()) return
         launchWrite {
-            try {
+            val error = try {
                 // 关系幂等：全部已存在时不写库、不推进聚合版本。
                 tripRepository.addPlacesVersioned(tripId, placeIds)
+                null
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (e: Exception) {
-                _writeEvents.send(writeFailureText(e))
+                writeFailureText(e)
             }
-            refreshNow()
+            refreshAfterWrite()
+            if (onDone != null) onDone(error) else if (error != null) _writeEvents.send(error)
         }
     }
 
@@ -267,37 +278,45 @@ class TripTimelineViewModel @Inject constructor(
         }
     }
 
-    /** 色块拖拽 → 整段平移（15 分钟吸附由 UI 算好）。跨 0 点时换算 plan_date。 */
-    fun shiftSchedule(scheduleId: String, deltaMin: Int) {
+    /**
+     * 色块拖拽/卡片按钮 → 整段平移（15 分钟吸附由 UI 算好）。跨 0 点时换算 plan_date。
+     * 所有入口统一走带行程日期区间校验与版本校验的写入；未传期望版本时以写锁内当前读到的最新版本为期望。
+     * 成功后的移动反馈与是否显式传入期望版本无关。
+     */
+    fun shiftSchedule(scheduleId: String, deltaMin: Int, expectedScheduleUpdatedAt: Long? = null) {
         if (deltaMin == 0) return
         launchWrite {
-            val row = schedules.value.firstOrNull { it.schedule.id == scheduleId } ?: return@launchWrite
-            val start = TripTime.tripStart(trip.value?.startDate)
-            val dayOffset = TripTime.dayOffset(start, row.schedule.planDate)
-            val newAbs = TripTime.absMinutes(dayOffset, row.schedule.startMin) + deltaMin
-            if (newAbs < 0) return@launchWrite
-            // endMin 相对 planDate 的零点；整段平移后保持原绝对结束时刻，按新 planDate 重新换算。
-            val oldEndAbs = TripTime.absMinutes(dayOffset, row.schedule.endMin)
-            val newEndAbs = oldEndAbs + deltaMin
-            val (newDayOffset, newStartMin) = TripTime.splitAbs(newAbs)
-            val newEndMin = newEndAbs - newDayOffset * TripTime.MIN_PER_DAY
-            if (newEndMin < newStartMin) return@launchWrite
-            val newDate = start.plusDays(newDayOffset.toLong()).toString()
+            val current = schedules.value.firstOrNull { it.schedule.id == scheduleId }?.schedule
+            if (current == null) {
+                if (expectedScheduleUpdatedAt != null) _writeEvents.send("这段安排已被取消")
+                return@launchWrite
+            }
+            val currentDate = runCatching { LocalDate.parse(current.planDate) }.getOrNull()
+            if (currentDate == null) {
+                _writeEvents.send("安排日期无法解析，无法移动")
+                return@launchWrite
+            }
+            val shiftedStart = current.startMin + deltaMin
+            val dayDelta = Math.floorDiv(shiftedStart, TripTime.MIN_PER_DAY)
+            val newStart = Math.floorMod(shiftedStart, TripTime.MIN_PER_DAY)
+            val newDate = currentDate.plusDays(dayDelta.toLong())
+            val target = current.copy(
+                planDate = newDate.toString(),
+                startMin = newStart,
+                endMin = newStart + (current.endMin - current.startMin),
+            )
             try {
-                tripRepository.updateScheduleVersioned(
-                    row.schedule.copy(
-                        planDate = newDate,
-                        startMin = newStartMin,
-                        endMin = newEndMin,
-                    ),
-                    row.schedule.updatedAt,
+                tripRepository.shiftScheduleWithinTripVersioned(
+                    target,
+                    expectedScheduleUpdatedAt ?: current.updatedAt,
                 )
+                _writeEvents.send("已移动至 ${scheduleRangeText(target)}")
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (e: Exception) {
                 _writeEvents.send(writeFailureText(e))
             }
-            refreshNow()
+            refreshAfterWrite()
         }
     }
 
@@ -312,7 +331,11 @@ class TripTimelineViewModel @Inject constructor(
             val row = schedules.value.firstOrNull { it.schedule.id == scheduleId } ?: return@launchWrite
             val sch = row.schedule
             val tripStart = TripTime.tripStart(trip.value?.startDate)
-            val dayOffset = TripTime.dayOffset(tripStart, sch.planDate)
+            val dayOffset = runCatching { TripTime.dayOffset(tripStart, sch.planDate) }.getOrNull()
+            if (dayOffset == null) {
+                _writeEvents.send("安排日期无法解析，无法调整时间")
+                return@launchWrite
+            }
             if (edge == 0) {
                 val absStart = TripTime.absMinutes(dayOffset, sch.startMin) + deltaMin
                 val absEnd = TripTime.absMinutes(dayOffset, sch.endMin)
@@ -322,7 +345,7 @@ class TripTimelineViewModel @Inject constructor(
                 val newEndMin = absEnd - newDayOffset * TripTime.MIN_PER_DAY
                 if (newEndMin < newStartMin) return@launchWrite
                 try {
-                    tripRepository.updateScheduleVersioned(
+                    tripRepository.shiftScheduleWithinTripVersioned(
                         sch.copy(
                             planDate = tripStart.plusDays(newDayOffset.toLong()).toString(),
                             startMin = newStartMin,
@@ -339,7 +362,7 @@ class TripTimelineViewModel @Inject constructor(
                 val newEnd = sch.endMin + deltaMin
                 if (newEnd < sch.startMin) return@launchWrite
                 try {
-                    tripRepository.updateScheduleVersioned(
+                    tripRepository.shiftScheduleWithinTripVersioned(
                         sch.copy(endMin = newEnd),
                         sch.updatedAt,
                     )
@@ -354,18 +377,20 @@ class TripTimelineViewModel @Inject constructor(
     }
 
     /** S15「移出时间轴」：只删这一段，不动点位。 */
-    fun removeSchedule(scheduleId: String, expectedScheduleUpdatedAt: Long) {
+    fun removeSchedule(scheduleId: String, expectedScheduleUpdatedAt: Long, onDone: ((String?) -> Unit)? = null) {
         launchWrite {
-            try {
+            val error = try {
                 tripRepository.deleteScheduleVersioned(scheduleId, expectedScheduleUpdatedAt)
+                null
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (_: ScheduleNotFoundException) {
-                _writeEvents.send("这段安排已被取消")
+                "这段安排已被取消"
             } catch (e: Exception) {
-                _writeEvents.send(writeFailureText(e))
+                writeFailureText(e)
             }
-            refreshNow()
+            refreshAfterWrite()
+            if (onDone != null) onDone(error) else if (error != null) _writeEvents.send(error)
         }
     }
 
@@ -399,14 +424,67 @@ class TripTimelineViewModel @Inject constructor(
             } catch (e: Exception) {
                 writeFailureText(e)
             }
-            try {
-                refreshNow()
+            refreshAfterWrite()
+            onDone(failureMessage == null, failureMessage)
+        }
+    }
+
+    internal fun previewTripDates(start: LocalDate, end: LocalDate, onDone: (Result<TripDateChange>) -> Unit) {
+        val id = tripId
+        launchWrite {
+            val result = try {
+                require(!end.isBefore(start)) { "结束日期不能早于开始日期" }
+                val current = tripRepository.getById(id) ?: error("行程不存在")
+                val startDate = start.toString()
+                val endDate = end.toString()
+                val affected = if (current.startDate == startDate && current.endDate == endDate) {
+                    emptyList()
+                } else {
+                    tripRepository.schedulesForTrip(id).filter {
+                        TripScheduleRange.fitsWithin(it.schedule, startDate, endDate) == false
+                    }
+                }
+                Result.success(TripDateChange(id, current.updatedAt, startDate, endDate, affected))
             } catch (cancel: CancellationException) {
                 throw cancel
-            } catch (_: Exception) {
-                _writeEvents.send("时间轴刷新失败，请重新进入行程")
+            } catch (error: Exception) {
+                Result.failure(error)
             }
-            onDone(failureMessage == null, failureMessage)
+            onDone(result)
+        }
+    }
+
+    internal fun confirmTripDates(preview: TripDateChange, onDone: (Result<Int>) -> Unit) {
+        launchWrite {
+            val result = try {
+                require(preview.tripId == tripId) { "行程已切换，请重新选择日期" }
+                val saved = tripRepository.updateTripVersioned(
+                    tripId = preview.tripId,
+                    expectedUpdatedAt = preview.tripVersion,
+                    newName = null,
+                    startDate = preview.start,
+                    endDate = preview.end,
+                )
+                Result.success(saved.removedSchedules)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: VersionConflictException) {
+                Result.failure(IllegalStateException("行程或安排已变化，请重新选择日期并核对影响"))
+            } catch (error: Exception) {
+                Result.failure(error)
+            }
+            refreshAfterWrite()
+            onDone(result)
+        }
+    }
+
+    private suspend fun refreshAfterWrite() {
+        try {
+            refreshNow()
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            _writeEvents.send("时间轴刷新失败，请重新进入行程")
         }
     }
 

@@ -12,17 +12,20 @@ import com.visualzyzy.chuxingdazi.data.repo.DeleteImpact
 import com.visualzyzy.chuxingdazi.data.repo.PlaceRepository
 import com.visualzyzy.chuxingdazi.data.repo.CategoryRepository
 import com.visualzyzy.chuxingdazi.data.repo.VersionConflictException
+import com.visualzyzy.chuxingdazi.ui.filter.observeListFilterMembership
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+
+internal data class VisitedWriteFailure(val placeId: String, val placeName: String, val message: String)
 
 /** S03 主地图的数据层接入（M3）。 */
 @HiltViewModel
@@ -75,12 +78,8 @@ class MapViewModel @Inject constructor(
     val allLists: StateFlow<List<ListEntity>> =
         listRepository.observeAll().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    suspend fun placeIdsInList(listId: String): Set<String> =
-        listRepository.observePlaceIdsInList(listId).first()
-
-    /** 2026-11-24 多选：所选清单点位 id 并集（S04 清单筛选）。 */
-    suspend fun placeIdsInLists(listIds: Set<String>): Set<String> =
-        listRepository.placeIdsInLists(listIds)
+    internal fun observeListMembership(listIds: Set<String>) =
+        observeListFilterMembership(listIds, listRepository::observePlaceIdsInList)
 
     /** S07「已安排」区块（2026-11-24 实装）：该点位在各行程里的时段（带行程名）。 */
     suspend fun schedulesForPlace(placeId: String): List<com.visualzyzy.chuxingdazi.data.db.dao.ScheduleWithTripRow> =
@@ -91,34 +90,41 @@ class MapViewModel @Inject constructor(
         regionHealer.kick()
     }
 
-    /** 一次性提示（到访切换被版本守卫拒绝等），屏层收 Toast。 */
-    private val _writeEvents = MutableSharedFlow<String>(extraBufferCapacity = 4)
-    val writeEvents = _writeEvents.asSharedFlow()
+    private val _writeEvents = MutableSharedFlow<VisitedWriteFailure>(extraBufferCapacity = 4)
+    internal val writeEvents = _writeEvents.asSharedFlow()
 
     /** 长按地图 = 进入 S06 选点（M4 起）；M3 的 quickAddPlace 已无调用方，第十六轮删除。 */
     private val toggleVisitedMutex = Mutex()
 
-    fun toggleVisited(place: PlaceEntity) {
+    fun toggleVisited(place: PlaceEntity, visited: Boolean? = null, onSettled: () -> Unit = {}) {
+        fun emitFailure(message: String) {
+            _writeEvents.tryEmit(VisitedWriteFailure(place.id, place.name, message))
+        }
         viewModelScope.launch {
-            toggleVisitedMutex.withLock {
-                val current = placeRepository.getById(place.id)
-                if (current == null) {
-                    _writeEvents.tryEmit("点位已被删除，到访状态没有保存")
-                    return@withLock
-                }
-                // 读当前版本后立即带版本写入；同一点位切换在锁内串行，连续点击按顺序切换而非
-                // 读同一旧版本后互撞版本冲突。被其它操作抢先时由仓储事务拒绝，只提示不覆盖。
-                val now = System.currentTimeMillis()
-                val target = !current.visited
-                try {
+            try {
+                toggleVisitedMutex.withLock {
+                    val current = placeRepository.getById(place.id)
+                    if (current == null) {
+                        emitFailure("点位已被删除，到访状态没有保存")
+                        return@withLock
+                    }
+                    val target = visited ?: !current.visited
+                    if (current.visited == target) return@withLock
+                    val now = System.currentTimeMillis()
                     placeRepository.updateVersioned(place.id, current.updatedAt) {
                         it.copy(visited = target, visitedAt = if (target) now else null)
                     }
-                } catch (e: VersionConflictException) {
-                    _writeEvents.tryEmit("点位刚被其他操作修改，到访状态没有保存，请重试")
-                } catch (e: IllegalArgumentException) {
-                    _writeEvents.tryEmit("点位已被删除，到访状态没有保存")
                 }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: VersionConflictException) {
+                emitFailure("点位刚被其他操作修改，到访状态没有保存，请重试")
+            } catch (_: IllegalArgumentException) {
+                emitFailure("点位已被删除，到访状态没有保存")
+            } catch (_: Exception) {
+                emitFailure("到访状态保存失败，请重试")
+            } finally {
+                onSettled()
             }
         }
     }

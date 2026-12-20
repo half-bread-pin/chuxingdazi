@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -32,6 +33,8 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -74,8 +77,16 @@ import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -115,7 +126,8 @@ fun TripTimelineScreen(
     tripId: String,
     onClose: () -> Unit,
     onOpenTripMap: (tripId: String) -> Unit = {},
-    onWalkThisDay: (tripId: String, date: String, originFromSchedule: Boolean) -> Unit = { _, _, _ -> },
+    onWalkThisDay: (tripId: String, date: String, originFromSchedule: Boolean, tripVersion: Long) -> Unit =
+        { _, _, _, _ -> },
     onOpenPacking: (tripId: String) -> Unit = {},
     // S15「到这里去」：跳路线规划并把终点预置为该点位（与 S07「导航前往」同链路）。
     onNavigateToPlace: (placeId: String) -> Unit = {},
@@ -136,20 +148,18 @@ fun TripTimelineScreen(
     // P7 交通腿：结果缓存 + 计算中状态 + 方式选择/手填弹窗
     val legCache by viewModel.legCache.collectAsStateWithLifecycle()
     val computingLegs by viewModel.computingLegs.collectAsStateWithLifecycle()
+    val scheduledTraffic = remember(schedules, tripPlaces) { scheduleTraffic(schedules, tripPlaces) }
+    var timelineFeedback by remember(tripId) { mutableStateOf<String?>(null) }
     var legDialogPair by remember { mutableStateOf<Pair<PlaceEntity, PlaceEntity>?>(null) }
     var manualLegPair by remember { mutableStateOf<Pair<PlaceEntity, PlaceEntity>?>(null) }
     var manualLegInput by remember { mutableStateOf("") }
     val toastContext = LocalContext.current
     LaunchedEffect(Unit) {
-        viewModel.legEvents.collect { msg ->
-            android.widget.Toast.makeText(toastContext, msg, android.widget.Toast.LENGTH_SHORT).show()
-        }
+        viewModel.legEvents.collect { timelineFeedback = it }
     }
     // 写入冲突/失败提示：冲突只说明“刚被其他操作修改，请重试”，界面已刷新到最新状态。
     LaunchedEffect(Unit) {
-        viewModel.writeEvents.collect { msg ->
-            android.widget.Toast.makeText(toastContext, msg, android.widget.Toast.LENGTH_SHORT).show()
-        }
+        viewModel.writeEvents.collect { timelineFeedback = it }
     }
 
     // 第十六轮（2026-11-14）：未定日期行程不再虚构「今天起的 7 天」——
@@ -184,6 +194,9 @@ fun TripTimelineScreen(
     }
     // 「选定这几天」弹层（未定日期行程的日期入口）
     var showDateRangePicker by remember { mutableStateOf(false) }
+    var dateChange by remember { mutableStateOf<TripDateChange?>(null) }
+    var dateChangeBusy by remember { mutableStateOf(false) }
+    var dateChangeError by remember { mutableStateOf<String?>(null) }
 
     // S15 面板目标：编辑已有段 / 从待安排池新建
     var editTarget by remember { mutableStateOf<ScheduleWithPlaceRow?>(null) }
@@ -195,7 +208,7 @@ fun TripTimelineScreen(
     // 松手只结束这一笔、把手保留，点时间轴空白 / 点别的色块 / 离开本屏才收起。
     var activeHandlesId by remember { mutableStateOf<String?>(null) }
     var showAddPicker by remember { mutableStateOf(false) }
-    var wizardQueue by remember { mutableStateOf<List<String>>(emptyList()) }
+    var wizard by remember(tripId) { mutableStateOf<ArrangementWizard?>(null) }
 
     // P31（2026-11-02）：待安排点位长按拖到时间轴 → 松手直接成块（默认 1 小时，15 分钟吸附）
     var poolDragPlace by remember { mutableStateOf<PlaceEntity?>(null) }
@@ -203,8 +216,7 @@ fun TripTimelineScreen(
     var timelineContentOrigin by remember { mutableStateOf(Offset.Zero) } // 时间轴视口 root 坐标
     var timelineViewportH by remember { mutableStateOf(0f) } // 时间轴视口高度（root px）
 
-    // 第九轮（2026-11-08）：「按这天走」弹层（两种出发点）；无安排时「在地图上显示」的 3 秒提示
-    var showWalkSheet by remember { mutableStateOf(false) }
+    var departure by remember(tripId) { mutableStateOf<DayDeparture?>(null) }
     // 第十三轮（2026-11-12）：3 秒阻断提示（「今日无安排」/「行程无安排」）——期间拦截全部触摸
     var blockTip by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(blockTip) {
@@ -212,12 +224,6 @@ fun TripTimelineScreen(
             delay(3_000)
             blockTip = null
         }
-    }
-
-    // 向导推进：当前段关闭（保存或取消）后弹下一个待安排项
-    fun advanceWizard() {
-        wizardQueue = wizardQueue.drop(1)
-        createTarget = pendingPlaces.firstOrNull { it.id == wizardQueue.firstOrNull() }
     }
 
     // 「现在」线：每 15 秒刷新（§6 S14；第九轮：页面久留也跟随实际时间移动）
@@ -325,7 +331,10 @@ fun TripTimelineScreen(
                             }
                         },
                         fontSize = 10.5.sp,
-                        modifier = Modifier.clickable { showDateRangePicker = true },
+                        modifier = Modifier.clickable(
+                            enabled = trip != null && !dateChangeBusy,
+                            onClickLabel = "修改行程日期",
+                        ) { showDateRangePicker = true },
                     )
                 }
                 Column(horizontalAlignment = Alignment.End) {
@@ -352,9 +361,9 @@ fun TripTimelineScreen(
                     Box(
                         contentAlignment = Alignment.CenterEnd,
                         modifier = Modifier
-                            .combinedClickable(onClick = { onOpenPacking(tripId) })
+                            .combinedClickable(onClickLabel = "打开物资清单", onClick = { onOpenPacking(tripId) })
                             .semantics(mergeDescendants = true) {
-                                contentDescription = "打开物资清单，已确认 ${packingCount.done} 项，共 ${packingCount.total} 项"
+                                stateDescription = "已确认 ${packingCount.done} 项，共 ${packingCount.total} 项"
                             }
                     ) {
                         Row(
@@ -413,7 +422,7 @@ fun TripTimelineScreen(
                     repeat(weekCount) { w ->
                         val firstDay = w * 7
                         val lastDay = minOf(firstDay + 6, dayCount - 1)
-                        val selected = viewportDay / 7 == w
+                        val selected = expandedWeek == w
                         // 第十六轮：该周内有安排 → 标记；2026-11-23 #11：小圆点改「有安排」文字
                         val weekHasSchedule = (firstDay..lastDay).any { it in scheduledDayOffsets }
                         WeekCard(
@@ -491,14 +500,13 @@ fun TripTimelineScreen(
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier
                             .background(Primary, RoundedCornerShape(14.dp))
-                            .clickable {
-                                // 第十三轮（2026-11-12）：所选当天没有任何安排 → 弹 3 秒「今日无安排」
-                                // 阻断提示，不弹「选择出发点」弹层
-                                val walkDate = tripStart.plusDays(viewportDay.toLong()).toString()
-                                if (viewModel.schedulesOnDay(walkDate).isEmpty()) {
+                            .clickable(enabled = !scrollState.isScrollInProgress && trip != null) {
+                                val date = tripStart.plusDays(viewportDay.toLong()).toString()
+                                val rows = viewModel.schedulesOnDay(date)
+                                if (rows.isEmpty()) {
                                     blockTip = "今日无安排"
                                 } else {
-                                    showWalkSheet = true
+                                    trip?.let { departure = DayDeparture(date, it.updatedAt, DayRoute(rows)) }
                                 }
                             }
                             .padding(horizontal = 12.dp, vertical = 6.dp),
@@ -591,10 +599,12 @@ fun TripTimelineScreen(
                                 if (activeHandlesId != row.schedule.id) activeHandlesId = null
                                 editTarget = row
                             },
+                            // 拖拽不携带 UI 快照版本，由 ViewModel 在写锁内按最新安排版本兜底。
                             onBlockShift = { id, delta -> viewModel.shiftSchedule(id, delta) },
                             onBlockResize = { id, edge, delta -> viewModel.resizeSchedule(id, edge, delta) },
                             legCache = legCache,
                             computingLegKeys = computingLegs,
+                            scheduledTraffic = scheduledTraffic,
                             onComputeLeg = { from, to -> legDialogPair = from to to },
                             // 第二十五轮：把手激活态（哪个色块的 2 秒按住解锁过）下发到每个块
                             activeHandlesId = activeHandlesId,
@@ -707,16 +717,30 @@ fun TripTimelineScreen(
                     if (activeHandlesId != row.schedule.id) activeHandlesId = null
                     editTarget = row
                 },
+                onShift = { row, delta ->
+                    timelineFeedback = null
+                    viewModel.shiftSchedule(row.schedule.id, delta, row.schedule.updatedAt)
+                },
+                traffic = scheduledTraffic,
+                legCache = legCache,
+                computingLegs = computingLegs,
+                onTraffic = { from, to -> legDialogPair = from to to },
             )
+            timelineFeedback?.let { message ->
+                Text(
+                    message,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                        .semantics { liveRegion = LiveRegionMode.Polite },
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
             PendingPool(
                 places = pendingPlaces,
                 categoriesById = categoriesById,
                 onPick = { createTarget = it },
                 onAdd = { showAddPicker = true },
                 onArrangeAll = {
-                    // 向导式：依次为待安排项打开 S15
-                    wizardQueue = pendingPlaces.map { it.id }
-                    createTarget = pendingPlaces.firstOrNull()
+                    if (pendingPlaces.isNotEmpty()) wizard = ArrangementWizard(pendingPlaces)
                 },
                 onPoolDragStart = { place, rootPos ->
                     poolDragPlace = place
@@ -749,137 +773,93 @@ fun TripTimelineScreen(
             )
         }
 
-        // 返回键守卫：屏内 AlertDialog（S15/交通腿/再安排一段/添加选择/选定这几天）开着时，
-        // 返回键若从 Dialog 窗口泄漏会落到 NavHost 直接弹回 S23（第十五轮实测）——
-        // 先按堆叠优先级关最上层的弹层，再放行路由返回。
-        androidx.activity.compose.BackHandler(
-            enabled = editTarget != null || duplicateTarget != null ||
-                legDialogPair != null || manualLegPair != null || showAddPicker || createTarget != null ||
-                showDateRangePicker,
-        ) {
-            when {
-                editTarget != null -> editTarget = null
-                duplicateTarget != null -> duplicateTarget = null
-                legDialogPair != null -> legDialogPair = null
-                manualLegPair != null -> manualLegPair = null
-                showAddPicker -> showAddPicker = false
-                showDateRangePicker -> showDateRangePicker = false
-                // 与面板取消路径一致：关当前段并推进「全部安排」向导
-                createTarget != null -> {
-                    createTarget = null
-                    if (wizardQueue.isNotEmpty()) advanceWizard()
-                }
+        departure?.let { snapshot ->
+            DayDepartureDialog(
+                departure = snapshot,
+                onDismiss = { departure = null },
+                onChoose = { fromFirst ->
+                    if (departure === snapshot) {
+                        departure = null
+                        onWalkThisDay(tripId, snapshot.date, fromFirst, snapshot.tripVersion)
+                    }
+                },
+            )
+        }
+
+        fun applyDateChange(preview: TripDateChange) {
+            if (dateChangeBusy) return
+            dateChangeBusy = true
+            viewModel.confirmTripDates(preview) { result ->
+                dateChangeBusy = false
+                dateChange = null
+                result.onSuccess { removed ->
+                    timelineFeedback = if (removed == 0) "已保存行程日期" else "已保存行程日期，移出 $removed 段安排，点位仍在行程中"
+                }.onFailure { dateChangeError = it.message ?: "保存行程日期失败，请重试" }
             }
         }
 
-        // 第九轮：「按这天走」出发点弹层——X / 点空白 / 系统返回 = 取消不跳转
-        if (showWalkSheet) {
-            androidx.activity.compose.BackHandler(enabled = true) { showWalkSheet = false }
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color(0x52000000))
-                    .clickable(onClick = { showWalkSheet = false }),
-            ) {
-                Column(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
-                        .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp))
-                        .clickable(
-                            interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
-                            indication = null,
-                        ) {}
-                        .padding(horizontal = 16.dp, vertical = 12.dp)
-                        .navigationBarsPadding(),
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = "✕",
-                            fontSize = 16.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier
-                                .clickable { showWalkSheet = false }
-                                .padding(6.dp),
-                        )
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Text(
-                            text = "按这天走 · 选择出发点",
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
+        if (showDateRangePicker) {
+            com.visualzyzy.chuxingdazi.ui.common.TripDateRangeDialog(
+                onDismiss = { showDateRangePicker = false },
+                onConfirm = { start, end ->
+                    showDateRangePicker = false
+                    timelineFeedback = null
+                    dateChangeBusy = true
+                    viewModel.previewTripDates(start, end) { result ->
+                        dateChangeBusy = false
+                        result.onSuccess { preview ->
+                            if (preview.affected.isEmpty()) applyDateChange(preview) else dateChange = preview
+                        }.onFailure { dateChangeError = it.message ?: "无法读取受影响的安排，请重试" }
                     }
-                    Spacer(modifier = Modifier.height(8.dp))
-                    val walkDate = tripStart.plusDays(viewportDay.toLong()).toString()
-                    WalkOptionRow(
-                        title = "从[我的位置]出发",
-                        subtitle = "起点 = 实时定位的位置",
+                },
+            )
+        }
+        dateChange?.let { preview ->
+            AlertDialog(
+                onDismissRequest = { if (!dateChangeBusy) dateChange = null },
+                title = { Text("确认日期变更和安排影响") },
+                text = {
+                    Column(
+                        modifier = Modifier.verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        showWalkSheet = false
-                        onWalkThisDay(tripId, walkDate, false)
+                        Text("新日期 ${preview.start} 至 ${preview.end}。以下 ${preview.affected.size} 段安排超出这个区间，将移出时间轴。")
+                        preview.affected.forEach { row -> Text("${row.placeName} · ${scheduleRangeText(row.schedule)}") }
+                        Text("这些点位仍保留在行程中。没有其他安排的点位会进入待安排。")
                     }
-                    Spacer(modifier = Modifier.height(8.dp))
-                    WalkOptionRow(
-                        title = "从第一个安排的点位出发",
-                        subtitle = "不使用我的位置；起点 = 这天时间最早的安排，其余按时间先后途经",
-                    ) {
-                        showWalkSheet = false
-                        onWalkThisDay(tripId, walkDate, true)
+                },
+                confirmButton = {
+                    TextButton(enabled = !dateChangeBusy, onClick = { applyDateChange(preview) }) {
+                        Text(if (dateChangeBusy) "正在保存…" else "保存日期并移出安排")
                     }
-                }
-            }
+                },
+                dismissButton = {
+                    TextButton(enabled = !dateChangeBusy, onClick = { dateChange = null }) { Text("取消") }
+                },
+            )
+        }
+        dateChangeError?.let { message ->
+            AlertDialog(
+                onDismissRequest = { dateChangeError = null },
+                title = { Text("无法修改行程日期") },
+                text = { Text(message) },
+                confirmButton = {
+                    TextButton(onClick = {
+                        dateChangeError = null
+                        showDateRangePicker = true
+                    }) { Text("重新选择日期") }
+                },
+                dismissButton = { TextButton(onClick = { dateChangeError = null }) { Text("关闭") } },
+            )
         }
 
-            // 第九轮：无任何安排时点「在地图上显示」→ 3 秒提示弹窗，不跳转
-            // 第十三轮（2026-11-12）：提示统一走 blockTip（文本「行程无安排」），
-            // 且 3 秒期间全屏拦截触摸（与「今日无安排」同一机制）。
-            // 第十六轮：「选定这几天」——未定日期行程的日期入口（两步选开始/结束）
-            if (showDateRangePicker) {
-                com.visualzyzy.chuxingdazi.ui.common.TripDateRangeDialog(
-                    onDismiss = { showDateRangePicker = false },
-                    onConfirm = { start, end ->
-                        // 第三十二轮（2026-11-15）：改日期后，区间外的安排移回待安排（repo 同事务删）；
-                        // 删了几段用 Toast 说明，避免「安排不见了」的困惑（222.jpg 黄山上客运站）
-                        viewModel.setTripDates(start.toString(), end.toString()) { removed ->
-                            if (removed > 0) {
-                                android.widget.Toast.makeText(
-                                    toastContext,
-                                    "行程日期变了，${removed} 段区间外的安排已移回待安排",
-                                    android.widget.Toast.LENGTH_LONG,
-                                ).show()
-                            }
-                        }
-                        showDateRangePicker = false
-                    },
-                )
-            }
-            blockTip?.let { tip ->
-                Box(
-                    modifier = Modifier
-                        .matchParentSize()
-                        .pointerInput(Unit) {
-                            awaitEachGesture {
-                                awaitFirstDown(requireUnconsumed = false)
-                                do {
-                                    val event = awaitPointerEvent()
-                                    event.changes.forEach { it.consume() }
-                                } while (event.changes.any { it.pressed })
-                            }
-                        },
-                )
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .background(Color(0xE614171C), RoundedCornerShape(14.dp))
-                        .padding(horizontal = 20.dp, vertical = 14.dp),
-                ) {
-                    Text(
-                        text = tip,
-                        fontSize = 13.5.sp,
-                        color = Color.White,
-                    )
-                }
-            }
+        blockTip?.let { tip ->
+            AlertDialog(
+                onDismissRequest = { blockTip = null },
+                text = { Text(tip) },
+                confirmButton = { TextButton(onClick = { blockTip = null }) { Text("关闭") } },
+            )
+        }
 
         // S15 安排时间面板（模态，覆盖全屏）
         editTarget?.let { row ->
@@ -901,10 +881,10 @@ fun TripTimelineScreen(
                 onSave = { entity, onResult ->
                     viewModel.saveSchedule(entity, row.schedule.updatedAt, onResult)
                 },
-                onRemove = {
-                    viewModel.removeSchedule(row.schedule.id, row.schedule.updatedAt)
-                    editTarget = null
+                onRemove = { onResult ->
+                    viewModel.removeSchedule(row.schedule.id, row.schedule.updatedAt, onResult)
                 },
+                hasTripDates = !undated,
                 // 第二十五轮（2026-11-14）：「再安排一段」从长按菜单挪进 S15 编辑面板
                 //（用户定调）——点它关编辑面板、打开新建模式（预填源段日期/时长，见下方
                 // duplicateTarget 分支），保存走 saveSchedule 新 UUID，与源段彼此独立。
@@ -924,38 +904,43 @@ fun TripTimelineScreen(
             )
             }
         }
-        createTarget?.let { place ->
+        val activeWizard = wizard
+        (activeWizard?.current ?: createTarget)?.let { place ->
             val category = categoriesById[place.categoryId]
             val defaults = viewModel.defaultTimesFor(place, category, tripStart)
-            // 2026-11-22 修复 #1（向导状态残留）：向导推进 createTarget 从 A 换到 B 不经过 null，
-            // Compose 位置复用让面板内部 remember（日期/时间/跨天天数）沿用 A 的旧值——过夜段后
-            // 连锁 +1d/+2d 即此根因。key 强制点位一换整面板重建，瞬态状态（保存中/确认弹窗等）
-            // 一次性清空，不会漏项。duplicateTarget 调用点同款保险（该路径每次经 null 重开本无残留）。
             key(place.id) {
-            ScheduleEditPanel(
-                tripId = tripId,
-                tripName = trip?.name ?: "",
-                tripStart = tripStart,
-                tripDays = dayCount,
-                placeId = place.id,
-                placeName = place.name,
-                existing = null,
-                initialDate = tripStart,
-                initialStartMin = defaults.first,
-                initialEndMin = defaults.second,
-                allSchedules = schedules,
-                onSave = { entity, onResult ->
-                    viewModel.saveSchedule(entity, expectedScheduleUpdatedAt = null) { ok, err ->
-                        onResult(ok, err)
-                        if (ok) advanceWizard()
-                    }
-                },
-                onRemove = null,
-                onClose = {
-                    createTarget = null
-                    if (wizardQueue.isNotEmpty()) advanceWizard()
-                },
-            )
+                ScheduleEditPanel(
+                    tripId = tripId,
+                    tripName = trip?.name ?: "",
+                    tripStart = tripStart,
+                    tripDays = dayCount,
+                    placeId = place.id,
+                    placeName = place.name,
+                    existing = null,
+                    initialDate = tripStart,
+                    initialStartMin = defaults.first,
+                    initialEndMin = defaults.second,
+                    allSchedules = schedules,
+                    hasTripDates = !undated,
+                    onSave = { entity, onResult ->
+                        viewModel.saveSchedule(entity, expectedScheduleUpdatedAt = null) { ok, err ->
+                            onResult(ok, err)
+                            if (activeWizard != null && wizard === activeWizard) {
+                                wizard = activeWizard.finish(place.id, completed = ok)
+                            }
+                        }
+                    },
+                    onRemove = null,
+                    onClose = {
+                        if (activeWizard == null) createTarget = null
+                        else wizard = null
+                    },
+                    onSaved = { if (activeWizard == null) createTarget = null },
+                    wizardProgress = activeWizard?.progress,
+                    onSkip = activeWizard?.let { current ->
+                        { wizard = current.finish(place.id, completed = true) }
+                    },
+                )
             }
         }
 
@@ -981,6 +966,7 @@ fun TripTimelineScreen(
                 initialEndMin = 10 * 60,
                 emptyTime = true,
                 allSchedules = schedules,
+                hasTripDates = !undated,
                 onSave = { entity, onResult ->
                     viewModel.saveSchedule(entity, expectedScheduleUpdatedAt = null, onDone = onResult)
                 },
@@ -992,12 +978,14 @@ fun TripTimelineScreen(
 
         // S25「＋添加」：从点位库选加入本行程（排除已在行程的）
         if (showAddPicker) {
-            val candidates = allPlaces.filter { p -> tripPlaces.none { it.id == p.id } }
+            val candidates = allPlaces?.filter { p -> tripPlaces.none { it.id == p.id } }
             TripPlacePickerSheet(
                 candidates = candidates,
-                onConfirm = { ids ->
-                    viewModel.addPlacesToTrip(ids)
-                    showAddPicker = false
+                onConfirm = { ids, onResult ->
+                    viewModel.addPlacesToTrip(ids) { error ->
+                        if (error == null) timelineFeedback = "已添加 ${ids.size} 个点位"
+                        onResult(error)
+                    }
                 },
                 onDismiss = { showAddPicker = false },
             )
@@ -1105,7 +1093,7 @@ fun TripTimelineScreen(
                             onValueChange = { v -> if (v.length <= 4 && v.all { it.isDigit() }) manualLegInput = v },
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            placeholder = { Text("分钟数，如 35", fontSize = 13.sp) },
+                            label = { Text("交通用时（分钟）") },
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
@@ -1170,7 +1158,8 @@ private fun TimelineGutter(tripStart: LocalDate, dayCount: Int) {
                     color = MaterialTheme.colorScheme.outline,
                     modifier = Modifier
                         .offset(y = (yDp - 6).dp)
-                        .padding(start = 8.dp),
+                        .padding(start = 8.dp)
+                        .clearAndSetSemantics {},
                 )
             }
         }
@@ -1193,6 +1182,7 @@ private fun TimelineContent(
     onBlockShift: (scheduleId: String, deltaMin: Int) -> Unit,
     onBlockResize: (scheduleId: String, edge: Int, deltaMin: Int) -> Unit,
     legCache: Map<String, TrafficLegCacheEntity>,
+    scheduledTraffic: Map<String, ScheduleTraffic>,
     computingLegKeys: Set<String>,
     onComputeLeg: (from: PlaceEntity, to: PlaceEntity) -> Unit,
     // 第二十五轮（2026-11-14）：把手激活态（2 秒按住解锁过的色块 id）——下发到各块决定是否画把手
@@ -1537,49 +1527,19 @@ private fun TimelineContent(
             )
         }
 
-        // P7 交通腿槽位（2026-11-23 #8 重排）：
-        // - 全部安排（含跨天段）按绝对时间排序取相邻对 → 酒店过夜段→次日早餐这类腿也能配对；
-        // - 「画布间隙」≥32 分钟（16dp）才显示——保证药丸永远落在两块画布之间的空白里，不压任何色块；
-        // - 真实间隙 >8 小时视为过夜/休整，不算「赶到下一站」，不配对。
-        val legSlots = remember(schedules, tripPlaces) {
-            val bs = schedules.sortedBy { rowStartAbs(it) }
-            buildList {
-                for (i in 0 until bs.size - 1) {
-                    val a = bs[i]
-                    val b = bs[i + 1]
-                    val paintedEndA = rowEndAbs(a) + (30 - (a.schedule.endMin - a.schedule.startMin)).coerceAtLeast(0)
-                    val visualGapMin = rowStartAbs(b) - paintedEndA
-                    val trueGapMin = rowStartAbs(b) - rowEndAbs(a)
-                    if (visualGapMin < 32 || trueGapMin > 480) continue
-                    val pa = tripPlaces.firstOrNull { it.id == a.schedule.placeId } ?: continue
-                    val pb = tripPlaces.firstOrNull { it.id == b.schedule.placeId } ?: continue
-                    add(LegSlot(a, b, pa, pb, paintedEndA))
-                }
-            }
-        }
-        legSlots.forEach { slot ->
-            val pairCache = legCache.values.filter {
-                it.fromPlaceId == slot.fromPlace.id && it.toPlaceId == slot.toPlace.id
-            }
-            val latest = pairCache.maxByOrNull { it.createdAt }
-            val computing = pairCache.any {
-                "${slot.fromPlace.id}_${slot.toPlace.id}_${it.mode}" in computingLegKeys
-            }
-            // 间隙顶=上一段画布终点；「来不及」警告继续用真实间隙（数据语义）
-            val gapTopDp = slot.endAbsMin * TripTime.DP_PER_MIN
-            val trueGapMin = rowStartAbs(slot.to) - rowEndAbs(slot.from)
-            val tooTight = latest != null && !computing && latest.minutes > trueGapMin
+        schedules.forEach { row ->
+            val link = scheduledTraffic[row.schedule.id] ?: return@forEach
+            val paddingMin = (30 - (row.schedule.endMin - row.schedule.startMin)).coerceAtLeast(0)
+            if (link.gapMin - paddingMin < 32) return@forEach
+            val computing = link.isComputing(computingLegKeys)
+            val latest = link.latestResult(legCache)
             LegPill(
-                topDp = gapTopDp + 1f, // 贴间隙顶 +1dp，永不压块（原为间隙中线居中）
-                text = when {
-                    computing -> "计算中…"
-                    tooTight -> "⚠ 可能来不及 · ${legResultText(latest)} · 间隔 $trueGapMin 分钟"
-                    latest != null -> legResultText(latest)
-                    else -> "估算到下一点的交通耗时" // P28：原「计算交通耗时」
-                },
+                topDp = (rowEndAbs(row) + paddingMin) * TripTime.DP_PER_MIN + 1f,
+                route = link.label,
+                text = link.status(computing, latest),
                 isComputing = computing,
                 hasResult = latest != null && !computing,
-                onClick = { onComputeLeg(slot.fromPlace, slot.toPlace) },
+                onClick = { onComputeLeg(link.from, link.to) },
             )
         }
 
@@ -1626,29 +1586,50 @@ private fun TimelineContent(
     }
 }
 
-/** 「按这天走」弹层里的选项行（第九轮）。 */
+private data class DayDeparture(val date: String, val tripVersion: Long, val route: DayRoute)
+
 @Composable
-private fun WalkOptionRow(title: String, subtitle: String, onClick: () -> Unit) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-    ) {
-        Text(text = title, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Primary)
-        Spacer(modifier = Modifier.height(2.dp))
-        Text(
-            text = subtitle,
-            fontSize = 10.5.sp,
-            lineHeight = 14.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-    }
+private fun DayDepartureDialog(
+    departure: DayDeparture,
+    onDismiss: () -> Unit,
+    onChoose: (Boolean) -> Unit,
+) {
+    val route = departure.route
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("按这天走 · ${departure.date}") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                route.rows.forEachIndexed { index, row ->
+                    val start = row.schedule
+                    val time = TripTime.minutesText(start.startMin)
+                    val whenText = if (start.planDate == departure.date) time else "${start.planDate} $time 开始，跨日"
+                    Text("${index + 1}. ${row.placeName} · $whenText", modifier = Modifier.padding(vertical = 4.dp))
+                }
+                Spacer(Modifier.height(12.dp))
+                Text("选择出发点", fontWeight = FontWeight.SemiBold)
+                listOf(false, true).forEach { fromFirst ->
+                    val reason = route.blockedReason(fromFirst)
+                    TextButton(
+                        onClick = { onChoose(fromFirst) },
+                        enabled = reason == null,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(if (fromFirst) "从第一个安排的点位出发" else "从我的位置出发")
+                    }
+                    if (reason != null) {
+                        Text(reason, color = MaterialTheme.colorScheme.error)
+                    } else if (fromFirst && route.rows.size == 1) {
+                        Text("只有一个安排，进入路线页后还需设置终点。")
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+    )
 }
 
-/** 周卡（108×60dp）：标题 + 标签同排行高 20，日期范围副行 18；未选中 1dp 描边，选中实底。 */
+/** 周卡（最小 108×60dp）：标题 + 标签同排最小行高 20，日期范围副行 18；未选中 1dp 描边，选中实底。 */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun WeekCard(
@@ -1666,21 +1647,26 @@ private fun WeekCard(
     val subColor = if (selected) Color(0xFFD8EDEA) else schedCardSub(dark)
     Box(
         Modifier
-            .size(108.dp, 60.dp)
+            .widthIn(min = 108.dp)
+            .heightIn(min = 60.dp)
             .clip(RoundedCornerShape(10.dp))
             .background(bg)
             .then(if (!selected) Modifier.border(1.dp, border, RoundedCornerShape(10.dp)) else Modifier)
-            .combinedClickable(onClick = onClick)
+            .selectable(selected = selected, role = Role.RadioButton, onClick = onClick)
+            .semantics { stateDescription = if (hasSchedule) "有安排" else "无安排" }
             .padding(start = 8.dp, end = 8.dp, top = 8.dp, bottom = 10.dp),
     ) {
-        Column(Modifier.fillMaxWidth()) {
-            Row(Modifier.fillMaxWidth().height(20.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column {
+            Row(
+                Modifier.widthIn(min = 92.dp).heightIn(min = 20.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Text(
                     text = title,
                     fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold,
                     color = titleColor,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
+                    maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis,
                 )
                 if (hasSchedule) {
                     Spacer(Modifier.width(4.dp))
@@ -1688,12 +1674,16 @@ private fun WeekCard(
                 }
             }
             Spacer(Modifier.height(4.dp))
-            Text(text = dateRange, fontSize = 11.sp, lineHeight = 18.sp, color = subColor)
+            Text(
+                text = dateRange,
+                fontSize = 11.sp, lineHeight = 18.sp, color = subColor,
+                maxLines = 1, softWrap = false,
+            )
         }
     }
 }
 
-/** 日卡（48×68dp）：日期 20 / 星期 16 / 标签 18，竖向内边距 6+4，无安排用 18dp 空位顶住卡高。 */
+/** 日卡（最小 48×68dp）：日期 20 / 星期 16 / 标签 18，竖向内边距 6+4，无安排用 18dp 空位顶住卡高。 */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun DayPill(
@@ -1710,21 +1700,29 @@ private fun DayPill(
     val subColor = if (selected) Color(0xFFD8EDEA) else schedCardSub(dark)
     Box(
         Modifier
-            .size(48.dp, 68.dp)
+            .widthIn(min = 48.dp)
+            .heightIn(min = 68.dp)
             .clip(RoundedCornerShape(10.dp))
             .background(bg)
             .then(if (!selected) Modifier.border(1.dp, border, RoundedCornerShape(10.dp)) else Modifier)
-            .combinedClickable(onClick = onClick)
+            .selectable(selected = selected, role = Role.RadioButton, onClick = onClick)
+            .semantics { stateDescription = if (hasSchedule) "有安排" else "无安排" }
             .padding(start = 2.dp, end = 2.dp, top = 6.dp, bottom = 4.dp),
+        contentAlignment = Alignment.TopCenter,
     ) {
-        Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Text(
                 text = TripTime.dateText(date),
                 fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold,
                 color = titleColor,
+                maxLines = 1, softWrap = false,
             )
             Spacer(Modifier.height(2.dp))
-            Text(text = TripTime.weekdayText(date), fontSize = 11.sp, lineHeight = 16.sp, color = subColor)
+            Text(
+                text = TripTime.weekdayText(date),
+                fontSize = 11.sp, lineHeight = 16.sp, color = subColor,
+                maxLines = 1, softWrap = false,
+            )
             Spacer(Modifier.height(2.dp))
             if (hasSchedule) ScheduleTag(text = "有安排", selected = selected, dark = dark)
             else Spacer(Modifier.height(18.dp))
@@ -1732,31 +1730,62 @@ private fun DayPill(
     }
 }
 
-/** 「有安排」标签（44×18dp）：选中 16% 白底白字，未选中浅底主色字。 */
+/** 「有安排」标签（最小 44×18dp）：选中 16% 白底白字，未选中浅底主色字。 */
 @Composable
 private fun ScheduleTag(text: String, selected: Boolean, dark: Boolean) {
     Box(
         Modifier
-            .size(44.dp, 18.dp)
-            .background(if (selected) Color(0x29FFFFFF) else schedTagBg(dark), RoundedCornerShape(5.dp)),
+            .widthIn(min = 44.dp)
+            .heightIn(min = 18.dp)
+            .background(if (selected) Color(0x29FFFFFF) else schedTagBg(dark), RoundedCornerShape(5.dp))
+            .padding(horizontal = 2.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text = text,
             fontSize = 11.sp, lineHeight = 14.sp, fontWeight = FontWeight.Medium,
             color = if (selected) Color.White else schedTagText(dark),
+            maxLines = 1, softWrap = false,
         )
     }
 }
 
 /** P7 交通腿槽位（相邻安排对；2026-11-23 #8 起含跨天段，画布间隙 ≥32 分钟才产生）。 */
-private data class LegSlot(
-    val from: ScheduleWithPlaceRow,
-    val to: ScheduleWithPlaceRow,
-    val fromPlace: PlaceEntity,
-    val toPlace: PlaceEntity,
-    val endAbsMin: Int, // 画布间隙顶（上一段画布终点：真实结束 + 保底高度补齐）
-)
+private data class ScheduleTraffic(val from: PlaceEntity, val to: PlaceEntity, val gapMin: Int) {
+    val label: String get() = "${from.name} 至 ${to.name} 的交通"
+
+    fun latestResult(cache: Map<String, TrafficLegCacheEntity>): TrafficLegCacheEntity? =
+        cache.values.filter { it.fromPlaceId == from.id && it.toPlaceId == to.id }.maxByOrNull { it.createdAt }
+
+    fun isComputing(keys: Set<String>): Boolean =
+        TravelMode.entries.any { "${from.id}_${to.id}_${it.name}" in keys }
+
+    fun status(computing: Boolean, latest: TrafficLegCacheEntity?): String = when {
+        computing -> "正在计算交通用时…"
+        latest == null -> "估算或手填交通用时"
+        latest.minutes > gapMin -> "可能来不及 · ${legResultText(latest)} · 间隔 $gapMin 分钟"
+        else -> legResultText(latest)
+    }
+}
+
+private fun scheduleTraffic(
+    rows: List<ScheduleWithPlaceRow>,
+    places: List<PlaceEntity>,
+): Map<String, ScheduleTraffic> {
+    val placesById = places.associateBy { it.id }
+    return rows.sortedWith(compareBy({ it.schedule.planDate }, { it.schedule.startMin }, { it.schedule.createdAt }))
+        .zipWithNext()
+        .mapNotNull { (from, to) ->
+            val a = from.schedule
+            val b = to.schedule
+            val offset = TripTime.dayOffset(LocalDate.parse(a.planDate), b.planDate) * 1440
+            val gap = offset + b.startMin - a.endMin
+            if (gap !in 0..480) return@mapNotNull null
+            val first = placesById[a.placeId] ?: return@mapNotNull null
+            val next = placesById[b.placeId] ?: return@mapNotNull null
+            a.id to ScheduleTraffic(first, next, gap)
+        }.toMap()
+}
 
 private fun legModeLabel(mode: String): String = when (mode) {
     "DRIVING" -> "驾车"
@@ -1774,7 +1803,7 @@ private fun legDistanceText(distanceM: Int): String = when {
 
 private fun legResultText(e: TrafficLegCacheEntity): String = when (e.mode) {
     "MANUAL" -> "约 ${e.minutes} 分钟 · 手填"
-    else -> "${legModeLabel(e.mode)} ${e.minutes} 分钟${legDistanceText(e.distanceM)}"
+    else -> "${legModeLabel(e.mode)}估算 ${e.minutes} 分钟${legDistanceText(e.distanceM)}"
 }
 
 /** P7 交通腿按钮/结果药丸（§6 S14：默认不显示，用户点击才调接口计算真实路线）。
@@ -1782,6 +1811,7 @@ private fun legResultText(e: TrafficLegCacheEntity): String = when (e.mode) {
 @Composable
 private fun LegPill(
     topDp: Float,
+    route: String,
     text: String,
     isComputing: Boolean,
     hasResult: Boolean,
@@ -1806,7 +1836,11 @@ private fun LegPill(
                 color = if (hasResult) Color.Transparent else Primary.copy(alpha = 0.55f),
                 shape = RoundedCornerShape(9.dp),
             )
-            .clickable(enabled = !isComputing, onClick = onClick)
+            .clickable(enabled = !isComputing, role = Role.Button, onClick = onClick)
+            .semantics {
+                contentDescription = route
+                stateDescription = text
+            }
             .padding(horizontal = 8.dp, vertical = 2.dp),
     )
 }
@@ -2109,7 +2143,15 @@ private fun ScheduleBlock(
                     }
                 }
             }
-            .padding(start = 8.dp, end = 6.dp),
+            .padding(start = 8.dp, end = 6.dp)
+            .clearAndSetSemantics {
+                contentDescription = "$timeRange ${row.placeName}"
+                role = Role.Button
+                onClick {
+                    onTap()
+                    true
+                }
+            },
     ) {
         val visited = place?.visited == true
         // 三档排版重构（2026-11-23 #1-#4 改造 A）：时间字号三档统一 10.5sp Bold；
@@ -2294,81 +2336,80 @@ private fun ScheduledPool(
     groups: List<Pair<PlaceEntity, List<ScheduleWithPlaceRow>>>,
     categoriesById: Map<String, CategoryEntity>,
     onPick: (ScheduleWithPlaceRow) -> Unit,
-    modifier: Modifier = Modifier,
+    onShift: (ScheduleWithPlaceRow, Int) -> Unit,
+    traffic: Map<String, ScheduleTraffic>,
+    legCache: Map<String, TrafficLegCacheEntity>,
+    computingLegs: Set<String>,
+    onTraffic: (PlaceEntity, PlaceEntity) -> Unit,
 ) {
-    if (groups.isEmpty()) return
-    Column(modifier = modifier.background(MaterialTheme.colorScheme.surface)) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
-        ) {
-            Text(
-                text = "已安排 · ${groups.size}",
-                fontSize = 12.5.sp,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.weight(1f),
-            )
-        }
+    val segmentCount = groups.sumOf { (_, rows) -> rows.size }
+    if (segmentCount == 0) return
+    Column(Modifier.background(MaterialTheme.colorScheme.surface)) {
+        Text(
+            text = "已安排 · $segmentCount 段",
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp).semantics { heading() },
+        )
         Row(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp),
+            modifier = Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
         ) {
             groups.forEach { (place, rows) ->
                 val category = categoriesById[place.categoryId]
                 val color = parseColor(category?.color)
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(11.dp))
-                        .combinedClickable(onClick = { onPick(rows.first()) })
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
-                ) {
-                    CategoryIconSmall(category = category, color = color)
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Column {
-                        Text(
-                            text = place.name,
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            lineHeight = 15.sp, // 第三十二轮：补显式行高，去除 bodyLarge 24sp 行框的死空间
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.width(76.dp),
-                        )
-                        // 2026-11-23 #10：每卡最多显示前 2 段（原全量渲染把「已安排」行撑高，
-                        // 北海宾馆 4 段 → 4 行）；超出收进提示行，全部段经 #9 的段胶囊浏览。
-                        rows.take(2).forEach { row ->
-                            val s = row.schedule
-                            val endText = if (s.endMin >= 1440) {
-                                "次日 ${TripTime.minutesText(s.endMin % 1440)}"
-                            } else {
-                                TripTime.minutesText(s.endMin)
+                rows.forEach { row ->
+                    key(row.schedule.id) {
+                        val range = scheduleRangeText(row.schedule)
+                        Column(
+                            Modifier.width(212.dp)
+                                .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(11.dp))
+                                .padding(horizontal = 4.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth()
+                                    .clickable(role = Role.Button, onClickLabel = "编辑这段安排") { onPick(row) }
+                                    .padding(horizontal = 6.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                CategoryIconSmall(category = category, color = color)
+                                Spacer(Modifier.width(6.dp))
+                                Column {
+                                    Text(place.name, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                                    Text(range, fontSize = 11.sp, lineHeight = 14.sp)
+                                }
                             }
-                            Text(
-                                text = "${TripTime.dateText(java.time.LocalDate.parse(s.planDate))} " +
-                                    "${TripTime.minutesText(s.startMin)}–$endText",
-                                fontSize = 9.sp,
-                                lineHeight = 12.sp, // 第三十二轮：多段时间行距收紧（原继承 24sp 行框）
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                            )
-                        }
-                        if (rows.size > 2) {
-                            Text(
-                                text = "…还有 ${rows.size - 2} 段 · 点卡片可切换",
-                                fontSize = 9.sp,
-                                lineHeight = 12.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                            )
+                            Row {
+                                TextButton(
+                                    onClick = { onShift(row, -TripTime.MIN_PER_DAY) },
+                                    modifier = Modifier.weight(1f).semantics {
+                                        contentDescription = "整段前移一天，${place.name}，$range"
+                                    },
+                                ) { Text("前移一天") }
+                                TextButton(
+                                    onClick = { onShift(row, TripTime.MIN_PER_DAY) },
+                                    modifier = Modifier.weight(1f).semantics {
+                                        contentDescription = "整段后移一天，${place.name}，$range"
+                                    },
+                                ) { Text("后移一天") }
+                            }
+                            traffic[row.schedule.id]?.let { leg ->
+                                val computing = leg.isComputing(computingLegs)
+                                val status = leg.status(computing, leg.latestResult(legCache))
+                                TextButton(
+                                    enabled = !computing,
+                                    onClick = { onTraffic(leg.from, leg.to) },
+                                    modifier = Modifier.fillMaxWidth()
+                                        .semantics { liveRegion = LiveRegionMode.Polite },
+                                ) {
+                                    Text("到${leg.to.name} · $status", fontSize = 11.sp, lineHeight = 14.sp)
+                                }
+                            }
                         }
                     }
                 }
             }
         }
-        Spacer(modifier = Modifier.height(2.dp)) // 第三十二轮：与下方「待安排」的间隔收紧（原 6dp）
     }
 }
 
@@ -2482,127 +2523,93 @@ private fun PendingPool(
 /** S25「＋添加」选择浮层：点位库中未加入本行程的点位，多选后批量加入待安排池。 */
 @Composable
 private fun TripPlacePickerSheet(
-    candidates: List<PlaceEntity>,
-    onConfirm: (List<String>) -> Unit,
+    candidates: List<PlaceEntity>?,
+    onConfirm: (List<String>, (String?) -> Unit) -> Unit,
     onDismiss: () -> Unit,
 ) {
     var query by remember { mutableStateOf("") }
-    val selected = remember { androidx.compose.runtime.mutableStateListOf<String>() }
-    val filtered = if (query.isBlank()) candidates else candidates.filter { it.name.contains(query.trim(), ignoreCase = true) }
+    var selected by remember { mutableStateOf(setOf<String>()) }
+    var saving by remember { mutableStateOf(false) }
+    var failure by remember { mutableStateOf<String?>(null) }
+    val search = query.trim()
+    val filtered = candidates.orEmpty().filter {
+        it.name.contains(search, ignoreCase = true) || it.address?.contains(search, ignoreCase = true) == true
+    }
+    val currentSelection = candidates.orEmpty().filter { it.id in selected }.map { it.id }
+    val title = "从点位库添加"
+    val close = { if (!saving) onDismiss() }
 
-    Box(modifier = Modifier.fillMaxSize()) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color(0x59000000))
-                .clickable(onClick = onDismiss),
+    TripEditorDialog(title = title, busy = saving, onClose = close) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                title,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f).semantics { heading() },
+            )
+            TextButton(enabled = !saving, onClick = close) { Text("关闭") }
+        }
+        androidx.compose.material3.OutlinedTextField(
+            value = query,
+            onValueChange = { query = it },
+            singleLine = true,
+            enabled = !saving,
+            label = { Text("搜索点位名称或地址") },
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Text(
+            "已选 ${currentSelection.size} 个点位",
+            modifier = Modifier.padding(vertical = 6.dp).semantics { liveRegion = LiveRegionMode.Polite },
         )
         Column(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
-                .padding(16.dp)
-                .navigationBarsPadding(),
+            modifier = Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState()),
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = "从点位库添加 · 已选 ${selected.size}",
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.weight(1f),
-                )
-                Text(
-                    text = "✕",
-                    fontSize = 15.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier
-                        .clickable(onClick = onDismiss)
-                        .padding(6.dp),
-                )
+            val status = when {
+                candidates == null -> "正在读取点位库…"
+                candidates.isEmpty() -> "没有可加入的点位"
+                filtered.isEmpty() -> "没有匹配的点位"
+                else -> null
             }
-            Spacer(modifier = Modifier.height(8.dp))
-            androidx.compose.material3.OutlinedTextField(
-                value = query,
-                onValueChange = { query = it },
-                singleLine = true,
-                placeholder = { Text("搜索点位", fontSize = 13.sp) },
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Spacer(modifier = Modifier.height(6.dp))
-            Column(
-                modifier = Modifier
-                    .height(300.dp)
-                    .verticalScroll(rememberScrollState()),
-            ) {
-                if (filtered.isEmpty()) {
-                    Text(
-                        text = if (candidates.isEmpty()) "点位库里的点位都已在本行程" else "没有匹配的点位",
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(vertical = 12.dp),
-                    )
-                }
-                filtered.forEach { place ->
-                    val isSel = place.id in selected
+            status?.let {
+                Text(it, modifier = Modifier.padding(vertical = 10.dp).semantics { liveRegion = LiveRegionMode.Polite })
+            }
+            filtered.forEach { place ->
+                key(place.id) {
+                    val checked = place.id in selected
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable {
-                                if (isSel) selected.remove(place.id) else selected.add(place.id)
+                        modifier = Modifier.fillMaxWidth()
+                            .toggleable(value = checked, enabled = !saving, role = Role.Checkbox) { checkedNow ->
+                                selected = if (checkedNow) selected + place.id else selected - place.id
                             }
-                            .padding(vertical = 10.dp),
+                            .heightIn(min = 48.dp).padding(vertical = 4.dp),
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(20.dp)
-                                .background(
-                                    if (isSel) Primary else Color.Transparent,
-                                    androidx.compose.foundation.shape.CircleShape,
-                                )
-                                .border(
-                                    1.5.dp,
-                                    if (isSel) Primary else MaterialTheme.colorScheme.outline,
-                                    androidx.compose.foundation.shape.CircleShape,
-                                ),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            if (isSel) {
-                                Text(text = "✓", fontSize = 11.sp, color = Color.White, fontWeight = FontWeight.Bold)
+                        androidx.compose.material3.Checkbox(checked = checked, onCheckedChange = null, enabled = !saving)
+                        Spacer(Modifier.width(8.dp))
+                        Column {
+                            Text(place.name)
+                            place.address?.takeIf { it.isNotBlank() }?.let {
+                                Text(it, style = MaterialTheme.typography.bodySmall)
                             }
                         }
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Text(
-                            text = place.name,
-                            fontSize = 13.5.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
                     }
                 }
             }
-            Spacer(modifier = Modifier.height(10.dp))
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(44.dp)
-                    .background(
-                        if (selected.isNotEmpty()) Primary else MaterialTheme.colorScheme.surfaceVariant,
-                        RoundedCornerShape(13.dp),
-                    )
-                    .clickable(enabled = selected.isNotEmpty()) { onConfirm(selected.toList()) },
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = "确定 · ${selected.size} 个",
-                    color = if (selected.isNotEmpty()) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 14.sp,
-                )
-            }
         }
+        failure?.let { ScheduleMessage(it) }
+        androidx.compose.material3.Button(
+            modifier = Modifier.fillMaxWidth(),
+            enabled = currentSelection.isNotEmpty() && !saving,
+            onClick = {
+                if (!saving) {
+                    saving = true
+                    failure = null
+                    onConfirm(currentSelection) { error ->
+                        saving = false
+                        if (error == null) onDismiss() else failure = error
+                    }
+                }
+            },
+        ) { Text(if (saving) "正在添加…" else "添加所选点位") }
     }
 }
 

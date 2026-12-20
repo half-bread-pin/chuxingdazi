@@ -26,14 +26,15 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -48,14 +49,17 @@ import com.visualzyzy.chuxingdazi.data.prefs.Prefs
 import com.visualzyzy.chuxingdazi.ui.theme.Primary
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
-import kotlinx.coroutines.FlowPreview
+import kotlin.coroutines.resume
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 
-@OptIn(FlowPreview::class)
 @HiltViewModel
 class PointSearchViewModel @Inject constructor(
     private val routeTransfer: RouteTransfer,
@@ -63,57 +67,75 @@ class PointSearchViewModel @Inject constructor(
     @dagger.hilt.android.qualifiers.ApplicationContext private val appContext: android.content.Context,
 ) : ViewModel() {
 
-    /** 第十六轮：点位库就在本地——空搜索时展示最近添加的库内点位，点选直接回填。 */
     val libraryPlaces = placeRepository.observeAll()
-        .stateIn(viewModelScope, kotlinx.coroutines.flow.SharingStarted.WhileSubscribed(5000), emptyList())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    val keyword = MutableStateFlow("")
-    val results = MutableStateFlow<List<SuggestionItem>?>(null)
-    val searching = MutableStateFlow(false)
+    enum class Status { IDLE, SEARCHING, READY, FAILED }
+
+    data class SearchState(
+        val keyword: String = "",
+        val status: Status = Status.IDLE,
+        val items: List<SuggestionItem> = emptyList(),
+    )
+
+    private val currentSearch = MutableStateFlow(SearchState())
+    val searchState = currentSearch.asStateFlow()
 
     private val searcher = SuggestionSearcher(appContext)
-    private var city: String = "全国"
+    private var city = "全国"
+    private var searchJob: Job? = null
+    private var generation = 0L
 
     init {
         viewModelScope.launch {
-            keyword.debounce(300).collect { kw ->
-                if (kw.isBlank()) {
-                    results.value = emptyList()
-                    return@collect
+            Prefs.lastCity(appContext).collect { value ->
+                val updated = value?.takeIf { it.isNotBlank() } ?: "全国"
+                if (city != updated) {
+                    city = updated
+                    if (currentSearch.value.keyword.isNotBlank()) search(currentSearch.value.keyword)
                 }
-                searching.value = true
-                val r = kotlinx.coroutines.suspendCancellableCoroutine<List<SuggestionItem>?> { cont ->
-                    searcher.search(kw, city) { list -> cont.resumeIfActive(list) }
-                }
-                results.value = r
-                searching.value = false
             }
         }
     }
 
-    fun loadCity(context: android.content.Context) {
-        viewModelScope.launch {
-            Prefs.lastCity(context).collect { c -> if (!c.isNullOrBlank()) city = c }
+    fun search(keyword: String) {
+        val request = ++generation
+        searchJob?.cancel()
+        if (keyword.isBlank()) {
+            currentSearch.value = SearchState(keyword)
+            return
+        }
+        currentSearch.value = SearchState(keyword, Status.SEARCHING)
+        val requestCity = city
+        searchJob = viewModelScope.launch {
+            delay(300)
+            val items = withTimeoutOrNull(10_000L) {
+                suspendCancellableCoroutine<List<SuggestionItem>?> { continuation ->
+                    val cancel = searcher.search(keyword.trim(), requestCity) { continuation.resume(it) }
+                    continuation.invokeOnCancellation { cancel() }
+                }
+            }
+            if (request != generation) return@launch
+            currentSearch.value = if (items == null) SearchState(keyword, Status.FAILED)
+            else SearchState(keyword, Status.READY, items)
         }
     }
 
-    /** 选中 → 写入单例回传给 S10。 */
-    fun commit(target: String, item: SuggestionItem) {
-        val lat = item.lat ?: return
-        val lng = item.lng ?: return
+    fun commit(target: String, displayed: SearchState, item: SuggestionItem): Boolean {
+        if (currentSearch.value !== displayed || displayed.status != Status.READY) return false
+        val lat = item.lat ?: return false
+        val lng = item.lng ?: return false
         val payload = StopPayload(name = item.name, lat = lat, lng = lng, placeId = null)
         if (target == "origin") routeTransfer.pendingOrigin = payload else routeTransfer.pendingDestination = payload
+        return true
     }
 
-    /** 第十六轮：从点位库直接选（带 placeId，S10 显示库内名称语义）。 */
-    fun commitPlace(target: String, place: com.visualzyzy.chuxingdazi.data.db.entity.PlaceEntity) {
+    fun commitPlace(target: String, place: com.visualzyzy.chuxingdazi.data.db.entity.PlaceEntity): Boolean {
+        if (currentSearch.value.status != Status.IDLE) return false
         val payload = StopPayload(name = place.name, lat = place.lat, lng = place.lng, placeId = place.id)
         if (target == "origin") routeTransfer.pendingOrigin = payload else routeTransfer.pendingDestination = payload
+        return true
     }
-}
-
-private fun kotlinx.coroutines.CancellableContinuation<List<SuggestionItem>?>.resumeIfActive(value: List<SuggestionItem>?) {
-    if (isActive) resume(value) { }
 }
 
 /**
@@ -125,14 +147,9 @@ fun PointSearchScreen(
     target: String, // "origin" | "destination"
     onClose: () -> Unit,
 ) {
-    val context = LocalContext.current
     val viewModel: PointSearchViewModel = hiltViewModel()
-    val keyword by viewModel.keyword.collectAsStateWithLifecycle()
-    val results by viewModel.results.collectAsStateWithLifecycle()
+    val search by viewModel.searchState.collectAsStateWithLifecycle()
     val libraryPlaces by viewModel.libraryPlaces.collectAsStateWithLifecycle()
-    val searching by viewModel.searching.collectAsStateWithLifecycle()
-
-    LaunchedEffect(Unit) { viewModel.loadCity(context) }
 
     Column(
         modifier = Modifier
@@ -164,8 +181,8 @@ fun PointSearchScreen(
         }
 
         OutlinedTextField(
-            value = keyword,
-            onValueChange = { viewModel.keyword.value = it },
+            value = search.keyword,
+            onValueChange = viewModel::search,
             singleLine = true,
             placeholder = { Text("搜索任意地点（不必在点位库）", fontSize = 13.sp) },
             shape = RoundedCornerShape(13.dp),
@@ -175,23 +192,27 @@ fun PointSearchScreen(
         )
         Spacer(modifier = Modifier.height(8.dp))
 
-        when {
-            searching -> Text(
-                text = "搜索中…",
+        val statusText = when (search.status) {
+            PointSearchViewModel.Status.SEARCHING -> "搜索中…"
+            PointSearchViewModel.Status.FAILED -> "地图搜点失败，请检查网络后重试"
+            PointSearchViewModel.Status.READY -> "没有匹配的地点".takeIf { search.items.isEmpty() }
+            PointSearchViewModel.Status.IDLE -> null
+        }
+        if (statusText != null) {
+            Text(
+                text = statusText,
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-            )
-            results != null && results!!.isEmpty() && keyword.isNotBlank() -> Text(
-                text = "没有匹配的地点",
-                fontSize = 12.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp).semantics {
+                    liveRegion = LiveRegionMode.Polite
+                },
             )
         }
+        if (search.status == PointSearchViewModel.Status.FAILED) {
+            TextButton(onClick = { viewModel.search(search.keyword) }) { Text("重试地图搜点") }
+        }
 
-        // 第十六轮：空搜索不再一整页空白——上方先列点位库（最近添加），点选直接回填
-        val showLibrary = keyword.isBlank() && results?.isEmpty() != false
+        val showLibrary = search.status == PointSearchViewModel.Status.IDLE
         if (showLibrary && libraryPlaces.isNotEmpty()) {
             Text(
                 text = "从已有点位里选",
@@ -211,8 +232,7 @@ fun PointSearchScreen(
                             .fillMaxWidth()
                             .padding(horizontal = 16.dp, vertical = 4.dp)
                             .clickable {
-                                viewModel.commitPlace(target, place)
-                                onClose()
+                                if (viewModel.commitPlace(target, place)) onClose()
                             },
                     ) {
                         Column(modifier = Modifier.padding(12.dp)) {
@@ -242,7 +262,7 @@ fun PointSearchScreen(
             // 空串/同名同坐标的行也可能出现，仅按 uid/内容做 key 会撞重复 key "" 崩溃
             // （复现：S10 终点 → 地图搜点 → 输入「台湾」，测量期 IllegalArgumentException）。
             itemsIndexed(
-                results ?: emptyList(),
+                search.items,
                 key = { index, item -> "sug_${index}_${item.uid ?: "nouid"}" },
             ) { _, item ->
                 val lat = item.lat
@@ -254,10 +274,7 @@ fun PointSearchScreen(
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 4.dp)
                         .clickable(enabled = lat != null && lng != null) {
-                            if (lat != null && lng != null) {
-                                viewModel.commit(target, item)
-                                onClose()
-                            }
+                            if (viewModel.commit(target, search, item)) onClose()
                         },
                 ) {
                     Column(modifier = Modifier.padding(12.dp)) {

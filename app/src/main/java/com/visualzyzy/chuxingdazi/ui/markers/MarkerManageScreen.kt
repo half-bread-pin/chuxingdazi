@@ -21,14 +21,18 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -37,6 +41,11 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -44,6 +53,8 @@ import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.visualzyzy.chuxingdazi.data.db.entity.PlaceEntity
+import com.visualzyzy.chuxingdazi.ui.common.PlaceSearchBar
+import com.visualzyzy.chuxingdazi.ui.common.PlaceSearchMode
 import com.visualzyzy.chuxingdazi.ui.theme.Primary
 
 /**
@@ -61,16 +72,13 @@ fun MarkerManageScreen(
     viewModel: MarkerManageViewModel = hiltViewModel(),
 ) {
     val context = LocalContext.current
-    val places by viewModel.places.collectAsStateWithLifecycle()
+    val placesState by viewModel.placesState.collectAsStateWithLifecycle()
+    val places = (placesState as? MarkerPlacesState.Loaded)?.places.orEmpty()
     val categories by viewModel.categories.collectAsStateWithLifecycle()
     val message by viewModel.message.collectAsStateWithLifecycle()
 
-    // R9（第七轮 2026-11-06）：多搜索栏，每栏可切换模式（名称/地区/分类），多栏 AND 组合。
-    // 「＋」追加搜索栏（最多 3 栏 = 三种模式各一），附加栏可用 ✕ 移除。
-    // 第九轮（2026-11-08）：地区/分类模式改为点击筛选弹层（确认生效、取消不记录），共用
-    // ui/common/PlaceSearchBars 组件（S28/S24 同源）；文本框高度与模式 chip 一致。
-    var searchBars by remember {
-        mutableStateOf(listOf(com.visualzyzy.chuxingdazi.ui.common.PlaceSearchBar()))
+    var searchBars by rememberSaveable(stateSaver = markerSearchBarsSaver) {
+        mutableStateOf(listOf(PlaceSearchBar()))
     }
 
     val categoriesById = remember(categories) { categories.associateBy { it.id } }
@@ -101,31 +109,24 @@ fun MarkerManageScreen(
                     .padding(horizontal = 16.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                    contentDescription = "返回",
-                    modifier = Modifier
-                        .size(26.dp)
-                        .clickable(onClick = onClose),
-                )
+                IconButton(onClick = onClose) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回设置")
+                }
                 Column(modifier = Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(text = "标记管理", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
                     Text(
-                        text = "共 ${places.size} 个标记 · 删除会同时从清单与行程移除",
+                        text = "标记管理",
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.semantics { heading() },
+                    )
+                    Text(
+                        text = "删除会同时从清单与行程移除",
                         fontSize = 10.5.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                Spacer(modifier = Modifier.width(26.dp))
+                Spacer(modifier = Modifier.width(48.dp))
             }
-            Text(
-                text = "点标记进入编辑页（改名称/分类/图标/清单/到访/删除）。",
-                fontSize = 12.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 16.dp),
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-
             com.visualzyzy.chuxingdazi.ui.common.PlaceSearchBarsSection(
                 bars = searchBars,
                 onBarsChange = { searchBars = it },
@@ -133,7 +134,23 @@ fun MarkerManageScreen(
                 markedProvinces = markedProvinces,
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
             )
-            Spacer(modifier = Modifier.height(2.dp))
+            val filtering = searchBars.any { it.isActive }
+            Text(
+                text = when (placesState) {
+                    MarkerPlacesState.Loading -> "正在读取标记…"
+                    MarkerPlacesState.Failed -> "无法读取标记"
+                    is MarkerPlacesState.Loaded -> if (filtering) {
+                        "找到 ${filtered.size} 个标记"
+                    } else {
+                        "共 ${places.size} 个标记"
+                    }
+                },
+                modifier = Modifier
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .semantics { liveRegion = LiveRegionMode.Polite },
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
 
             LazyColumn(
                 modifier = Modifier
@@ -149,7 +166,7 @@ fun MarkerManageScreen(
                         tonalElevation = 1.dp,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { onEditPlace(place.id) },
+                            .clickable(role = Role.Button, onClickLabel = "打开点位") { onEditPlace(place.id) },
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
@@ -189,8 +206,6 @@ fun MarkerManageScreen(
                                     }
                                 }
                                 Text(
-                                    // R8（第七轮 2026-11-06）：「分类·坐标」→「分类·省份-城市」
-                                    // （直辖市省=市去重；region 还没自愈到时回退显示坐标）
                                     text = listOfNotNull(
                                         category?.name ?: "未知分类",
                                         regionLabel(place),
@@ -198,6 +213,13 @@ fun MarkerManageScreen(
                                     fontSize = 11.sp,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = place.address?.takeIf { it.isNotBlank() } ?: "暂无地址",
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
@@ -212,16 +234,18 @@ fun MarkerManageScreen(
                         }
                     }
                 }
-                if (filtered.isEmpty()) {
+                if (placesState == MarkerPlacesState.Failed) {
                     item {
-                        val anyQuery = searchBars.any { it.isActive }
+                        TextButton(onClick = viewModel::retryPlaces) { Text("重新读取标记") }
+                    }
+                }
+                if (placesState is MarkerPlacesState.Loaded && filtered.isEmpty()) {
+                    item {
                         Text(
-                            text = if (places.isEmpty()) {
-                                "还没有标记。回到主地图用「＋」添加。"
-                            } else if (anyQuery) {
+                            text = if (filtering) {
                                 "没有匹配当前搜索条件的标记"
                             } else {
-                                "没有标记"
+                                "还没有标记。回到主地图用「＋」添加。"
                             },
                             fontSize = 12.5.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -259,3 +283,25 @@ private fun MarkerCategoryIcon(iconKey: String?, size: androidx.compose.ui.unit.
         )
     }
 }
+
+
+private val markerSearchBarsSaver = listSaver<List<PlaceSearchBar>, Any>(
+    save = { bars ->
+        bars.flatMap { bar ->
+            listOf(bar.mode.name, bar.query, ArrayList(bar.categoryIds), ArrayList(bar.regions))
+        }
+    },
+    restore = { values ->
+        values.chunked(4).mapNotNull { fields ->
+            val mode = (fields.getOrNull(0) as? String)?.let { name ->
+                PlaceSearchMode.entries.firstOrNull { it.name == name }
+            } ?: return@mapNotNull null
+            PlaceSearchBar(
+                mode = mode,
+                query = fields.getOrNull(1) as? String ?: "",
+                categoryIds = (fields.getOrNull(2) as? List<*>)?.filterIsInstance<String>().orEmpty().toSet(),
+                regions = (fields.getOrNull(3) as? List<*>)?.filterIsInstance<String>().orEmpty(),
+            )
+        }.ifEmpty { listOf(PlaceSearchBar()) }
+    },
+)

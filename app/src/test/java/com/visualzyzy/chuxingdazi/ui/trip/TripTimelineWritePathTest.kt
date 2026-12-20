@@ -4,10 +4,13 @@ import androidx.test.core.app.ApplicationProvider
 import com.visualzyzy.chuxingdazi.data.db.ChuxingdaziDatabase
 import com.visualzyzy.chuxingdazi.data.db.TestDb
 import com.visualzyzy.chuxingdazi.data.repo.CategoryRepositoryImpl
+import com.visualzyzy.chuxingdazi.data.repo.InvalidScheduleException
 import com.visualzyzy.chuxingdazi.data.repo.PackingRepositoryImpl
 import com.visualzyzy.chuxingdazi.data.repo.PlaceRepository
 import com.visualzyzy.chuxingdazi.data.repo.PlaceRepositoryImpl
 import com.visualzyzy.chuxingdazi.data.repo.TripRepositoryImpl
+import com.visualzyzy.chuxingdazi.data.repo.VersionConflictException
+import java.time.LocalDate
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -97,9 +100,15 @@ class TripTimelineWritePathTest {
         awaitUntil { viewModel.trip.value != null }
     }
 
-    private fun saveNewSchedule(id: String, planDate: String, startMin: Int, endMin: Int): Boolean {
+    private fun saveNewSchedule(
+        id: String,
+        planDate: String,
+        startMin: Int,
+        endMin: Int,
+        forTripId: String = tripId,
+    ): Boolean {
         var result: Boolean? = null
-        viewModel.saveSchedule(TestDb.schedule(id, tripId, "p1", planDate, startMin, endMin), null) { ok, _ ->
+        viewModel.saveSchedule(TestDb.schedule(id, forTripId, "p1", planDate, startMin, endMin), null) { ok, _ ->
             result = ok
         }
         awaitUntil { result != null }
@@ -133,6 +142,314 @@ class TripTimelineWritePathTest {
         awaitUntil { viewModel.schedules.value.isEmpty() }
         assertEquals("2026-10-02", viewModel.trip.value!!.startDate)
         assertEquals("2026-10-03", viewModel.trip.value!!.endDate)
+    }
+
+    @Test
+    fun `缩短日期预览跨午夜安排 预览后有变更时必须重新核对`() = runBlocking {
+        loadTrip()
+        assertTrue(saveNewSchedule("day", "2026-10-03", 600, 660))
+        assertTrue(saveNewSchedule("night", "2026-10-03", 1410, 1500))
+
+        suspend fun preview(): TripDateChange {
+            val result = CompletableDeferred<Result<TripDateChange>>()
+            viewModel.previewTripDates(LocalDate.parse("2026-10-01"), LocalDate.parse("2026-10-03")) {
+                result.complete(it)
+            }
+            return withTimeout(5_000) { result.await().getOrThrow() }
+        }
+
+        suspend fun confirm(preview: TripDateChange): Result<Int> {
+            val result = CompletableDeferred<Result<Int>>()
+            viewModel.confirmTripDates(preview) { result.complete(it) }
+            return withTimeout(5_000) { result.await() }
+        }
+
+        val first = preview()
+        assertEquals(listOf("night"), first.affected.map { it.schedule.id })
+        assertEquals("2026-10-03 23:30 至 2026-10-04 01:00", scheduleRangeText(first.affected.single().schedule))
+        assertEquals("2026-10-05", tripRepository.getById(tripId)!!.endDate)
+
+        val day = db.scheduleDao().getById("day")!!
+        tripRepository.updateScheduleVersioned(day.copy(planDate = "2026-10-04"), day.updatedAt)
+
+        val rejected = confirm(first)
+        assertTrue(rejected.exceptionOrNull()?.message.orEmpty().contains("重新选择日期"))
+        assertEquals("2026-10-05", tripRepository.getById(tripId)!!.endDate)
+        assertEquals(2, tripRepository.schedulesForTrip(tripId).size)
+
+        val refreshed = preview()
+        assertEquals(setOf("day", "night"), refreshed.affected.map { it.schedule.id }.toSet())
+        assertEquals(2, confirm(refreshed).getOrThrow())
+        assertEquals("2026-10-03", tripRepository.getById(tripId)!!.endDate)
+        assertTrue(tripRepository.schedulesForTrip(tripId).isEmpty())
+        assertEquals(listOf("p1"), tripRepository.unscheduledPlaces(tripId).map { it.id })
+    }
+
+    @Test
+    fun `整段后移保留跨日时长 旧版本和超出日期都拒绝`() = runBlocking {
+        loadTrip()
+        assertTrue(saveNewSchedule("night", "2026-10-03", 1410, 1500))
+        assertTrue(saveNewSchedule("day", "2026-10-03", 600, 660))
+        val night = db.scheduleDao().getById("night")!!
+        val day = db.scheduleDao().getById("day")!!
+
+        viewModel.shiftSchedule(night.id, TripTime.MIN_PER_DAY, night.updatedAt)
+        assertTrue(withTimeout(5_000) { viewModel.writeEvents.first() }.contains("已移动"))
+        val shifted = db.scheduleDao().getById(night.id)!!
+        assertEquals(night.copy(planDate = "2026-10-04", updatedAt = shifted.updatedAt), shifted)
+
+        viewModel.shiftSchedule(night.id, -TripTime.MIN_PER_DAY, night.updatedAt)
+        val conflictMessage = withTimeout(5_000) { viewModel.writeEvents.first() }
+        assertTrue(conflictMessage.contains("修改"))
+        assertTrue("显式旧版本冲突不应发出移动成功反馈", !conflictMessage.contains("已移动"))
+        viewModel.shiftSchedule(night.id, TripTime.MIN_PER_DAY, shifted.updatedAt)
+        assertTrue(withTimeout(5_000) { viewModel.writeEvents.first() }.contains("须在行程日期内"))
+        assertEquals(shifted, db.scheduleDao().getById(night.id))
+        assertEquals(day, db.scheduleDao().getById(day.id))
+    }
+
+    @Test
+    fun `拖拽入口无版本参数时首日前移被拒绝且原日期时长版本不变`() = runBlocking {
+        val trip = tripRepository.create("仅开始日期行程拖拽", "2026-12-20", null, listOf("p1"))
+        viewModel.load(trip.id)
+        awaitUntil { viewModel.trip.value?.id == trip.id }
+        assertTrue(saveNewSchedule("startDay", "2026-12-20", 540, 600, trip.id))
+        awaitUntil { viewModel.schedules.value.any { it.schedule.id == "startDay" } }
+        val before = db.scheduleDao().getById("startDay")!!
+        val tripBefore = db.tripDao().getById(trip.id)!!
+
+        viewModel.shiftSchedule("startDay", -TripTime.MIN_PER_DAY)
+        val rejected = withTimeout(5_000) { viewModel.writeEvents.first() }
+        assertTrue(rejected.contains("开始日之前"))
+        assertEquals(before, db.scheduleDao().getById("startDay"))
+        assertEquals(tripBefore.updatedAt, db.tripDao().getById(trip.id)!!.updatedAt)
+    }
+
+    @Test
+    fun `拖拽入口无版本参数时移到结束日之后被拒绝`() = runBlocking {
+        loadTrip()
+        assertTrue(saveNewSchedule("lastDay", "2026-10-05", 540, 600))
+        awaitUntil { viewModel.schedules.value.any { it.schedule.id == "lastDay" } }
+        val before = db.scheduleDao().getById("lastDay")!!
+        val tripBefore = db.tripDao().getById(tripId)!!
+
+        viewModel.shiftSchedule("lastDay", TripTime.MIN_PER_DAY)
+        val rejected = withTimeout(5_000) { viewModel.writeEvents.first() }
+        assertTrue(rejected.contains("结束日之后"))
+        assertEquals(before, db.scheduleDao().getById("lastDay"))
+        assertEquals(tripBefore.updatedAt, db.tripDao().getById(tripId)!!.updatedAt)
+    }
+
+    @Test
+    fun `存量非法安排日期前移不发未捕获异常并给出提示`() = runBlocking {
+        loadTrip()
+        assertTrue(saveNewSchedule("s1", "2026-10-01", 540, 600))
+        awaitUntil { viewModel.schedules.value.any { it.schedule.id == "s1" } }
+        val before = db.scheduleDao().getById("s1")!!
+        val corrupted = before.copy(planDate = "bad-date")
+        db.scheduleDao().update(corrupted)
+        viewModel.refresh()
+        awaitUntil {
+            viewModel.schedules.value.firstOrNull { it.schedule.id == "s1" }?.schedule?.planDate == "bad-date"
+        }
+        val tripBefore = db.tripDao().getById(tripId)!!
+
+        val events = CopyOnWriteArrayList<String>()
+        val collector = CoroutineScope(Dispatchers.Unconfined).launch {
+            viewModel.writeEvents.collect { events += it }
+        }
+        viewModel.shiftSchedule("s1", -TripTime.MIN_PER_DAY)
+        awaitUntil { events.isNotEmpty() }
+        collector.cancel()
+
+        assertTrue(events.first().contains("无法解析"))
+        assertEquals(corrupted, db.scheduleDao().getById("s1"))
+        assertEquals(tripBefore.updatedAt, db.tripDao().getById(tripId)!!.updatedAt)
+    }
+
+    @Test
+    fun `拖边缘遇到非法安排日期时给出提示且不写入`() = runBlocking {
+        loadTrip()
+        assertTrue(saveNewSchedule("s1", "2026-10-01", 540, 600))
+        awaitUntil { viewModel.schedules.value.any { it.schedule.id == "s1" } }
+        val before = db.scheduleDao().getById("s1")!!
+        val corrupted = before.copy(planDate = "bad-date")
+        db.scheduleDao().update(corrupted)
+        viewModel.refresh()
+        awaitUntil {
+            viewModel.schedules.value.firstOrNull { it.schedule.id == "s1" }?.schedule?.planDate == "bad-date"
+        }
+        val tripBefore = db.tripDao().getById(tripId)!!
+
+        val events = CopyOnWriteArrayList<String>()
+        val collector = CoroutineScope(Dispatchers.Unconfined).launch {
+            viewModel.writeEvents.collect { events += it }
+        }
+        viewModel.resizeSchedule("s1", edge = 1, deltaMin = 15)
+        awaitUntil { events.isNotEmpty() }
+        collector.cancel()
+
+        assertTrue(events.first().contains("无法解析"))
+        assertEquals(corrupted, db.scheduleDao().getById("s1"))
+        assertEquals(tripBefore.updatedAt, db.tripDao().getById(tripId)!!.updatedAt)
+    }
+
+    @Test
+    fun `拖下边缘把跨天尾日推到结束日之后被拒绝`() = runBlocking {
+        loadTrip()
+        assertTrue(saveNewSchedule("lastDay", "2026-10-05", 1380, 1440))
+        awaitUntil { viewModel.schedules.value.any { it.schedule.id == "lastDay" } }
+        val before = db.scheduleDao().getById("lastDay")!!
+        val tripBefore = db.tripDao().getById(tripId)!!
+
+        viewModel.resizeSchedule("lastDay", edge = 1, deltaMin = 15)
+        val rejected = withTimeout(5_000) { viewModel.writeEvents.first() }
+        assertTrue(rejected.contains("结束日之后"))
+        assertEquals(before, db.scheduleDao().getById("lastDay"))
+        assertEquals(tripBefore.updatedAt, db.tripDao().getById(tripId)!!.updatedAt)
+    }
+
+    @Test
+    fun `仅有开始日期时首日前移被拒绝 次日前移回首日成功`() = runBlocking {
+        val trip = tripRepository.create("仅开始日期行程", "2026-12-20", null, listOf("p1"))
+        viewModel.load(trip.id)
+        awaitUntil { viewModel.trip.value?.id == trip.id }
+        assertTrue(saveNewSchedule("startDay", "2026-12-20", 540, 600, trip.id))
+        assertTrue(saveNewSchedule("nextDay", "2026-12-21", 540, 660, trip.id))
+        awaitUntil { viewModel.schedules.value.size == 2 }
+
+        val first = db.scheduleDao().getById("startDay")!!
+        val tripBefore = db.tripDao().getById(trip.id)!!
+        viewModel.shiftSchedule("startDay", -TripTime.MIN_PER_DAY, first.updatedAt)
+        val rejected = withTimeout(5_000) { viewModel.writeEvents.first() }
+        assertTrue(rejected.contains("开始日之前"))
+        assertEquals(first, db.scheduleDao().getById("startDay"))
+        assertEquals(tripBefore.updatedAt, db.tripDao().getById(trip.id)!!.updatedAt)
+
+        val next = db.scheduleDao().getById("nextDay")!!
+        viewModel.shiftSchedule("nextDay", -TripTime.MIN_PER_DAY, next.updatedAt)
+        val movedMessage = withTimeout(5_000) { viewModel.writeEvents.first() }
+        assertTrue(movedMessage.contains("已移动"))
+        val moved = db.scheduleDao().getById("nextDay")!!
+        assertEquals("2026-12-20", moved.planDate)
+        assertEquals(next.id, moved.id)
+        assertEquals(next.placeId, moved.placeId)
+        assertEquals(next.startMin, moved.startMin)
+        assertEquals(next.endMin - next.startMin, moved.endMin - moved.startMin)
+        assertEquals(540, moved.startMin)
+        assertEquals(660, moved.endMin)
+    }
+
+    @Test
+    fun `仅有结束日期时 24 点结束允许而延长到次日 00 点 01 被拒绝`() = runBlocking {
+        val trip = tripRepository.create("仅结束日期行程", null, "2026-12-20", listOf("p1"))
+        viewModel.load(trip.id)
+        awaitUntil { viewModel.trip.value?.id == trip.id }
+        assertTrue(saveNewSchedule("midnight", "2026-12-19", 540, 1440, trip.id))
+        assertTrue(saveNewSchedule("pastMidnight", "2026-12-19", 540, 1441, trip.id))
+        awaitUntil { viewModel.schedules.value.size == 2 }
+
+        val midnight = db.scheduleDao().getById("midnight")!!
+        viewModel.shiftSchedule("midnight", TripTime.MIN_PER_DAY, midnight.updatedAt)
+        val movedMessage = withTimeout(5_000) { viewModel.writeEvents.first() }
+        assertTrue(movedMessage.contains("已移动"))
+        val moved = db.scheduleDao().getById("midnight")!!
+        assertEquals("2026-12-20", moved.planDate)
+        assertEquals(midnight.id, moved.id)
+        assertEquals(midnight.placeId, moved.placeId)
+        assertEquals(midnight.endMin - midnight.startMin, moved.endMin - moved.startMin)
+        assertEquals(1440, moved.endMin)
+
+        val past = db.scheduleDao().getById("pastMidnight")!!
+        val tripBeforeReject = db.tripDao().getById(trip.id)!!
+        viewModel.shiftSchedule("pastMidnight", TripTime.MIN_PER_DAY, past.updatedAt)
+        val rejected = withTimeout(5_000) { viewModel.writeEvents.first() }
+        assertTrue(rejected.contains("结束日之后"))
+        assertEquals(past, db.scheduleDao().getById("pastMidnight"))
+        assertEquals(tripBeforeReject.updatedAt, db.tripDao().getById(trip.id)!!.updatedAt)
+    }
+
+    @Test
+    fun `未填写日期的行程仍可整段移动`() = runBlocking {
+        val trip = tripRepository.create("无日期行程", null, null, listOf("p1"))
+        viewModel.load(trip.id)
+        awaitUntil { viewModel.trip.value?.id == trip.id }
+        assertTrue(saveNewSchedule("s1", "2026-12-20", 540, 600, trip.id))
+        awaitUntil { viewModel.schedules.value.size == 1 }
+        val before = db.scheduleDao().getById("s1")!!
+
+        viewModel.shiftSchedule("s1", -TripTime.MIN_PER_DAY, before.updatedAt)
+        val movedMessage = withTimeout(5_000) { viewModel.writeEvents.first() }
+        assertTrue(movedMessage.contains("已移动"))
+        val moved = db.scheduleDao().getById("s1")!!
+        assertEquals("2026-12-19", moved.planDate)
+        assertEquals(before.id, moved.id)
+        assertEquals(before.placeId, moved.placeId)
+        assertEquals(before.endMin - before.startMin, moved.endMin - moved.startMin)
+    }
+
+    @Test
+    fun `旧版本移动请求仍被拒绝且成功移动保留归属与时长`() = runBlocking {
+        loadTrip()
+        assertTrue(saveNewSchedule("s1", "2026-10-01", 540, 600))
+        val before = db.scheduleDao().getById("s1")!!
+        val tripBefore = db.tripDao().getById(tripId)!!
+
+        val target = before.copy(planDate = "2026-10-02", startMin = 570, endMin = 630)
+        val (moved, newTripVersion) = tripRepository.shiftScheduleWithinTripVersioned(target, before.updatedAt)
+        assertEquals(before.id, moved.id)
+        assertEquals(before.placeId, moved.placeId)
+        assertEquals(before.endMin - before.startMin, moved.endMin - moved.startMin)
+        assertEquals("2026-10-02", moved.planDate)
+        assertTrue(moved.updatedAt > before.updatedAt)
+        assertTrue(newTripVersion > tripBefore.updatedAt)
+        assertEquals(moved, db.scheduleDao().getById("s1"))
+
+        val conflict = try {
+            tripRepository.shiftScheduleWithinTripVersioned(target.copy(planDate = "2026-10-03"), before.updatedAt)
+            null
+        } catch (e: VersionConflictException) {
+            e
+        }
+        assertTrue(conflict != null)
+        assertEquals(moved, db.scheduleDao().getById("s1"))
+        assertEquals(newTripVersion, db.tripDao().getById(tripId)!!.updatedAt)
+    }
+
+    @Test
+    fun `日程已填写但无法解析的日期阻止移动并给出提示`() = runBlocking {
+        val trip = tripRepository.create("坏日期行程", "bad-date", null, listOf("p1"))
+        viewModel.load(trip.id)
+        awaitUntil { viewModel.trip.value?.id == trip.id }
+        assertTrue(saveNewSchedule("s1", "2026-12-20", 540, 600, trip.id))
+        awaitUntil { viewModel.schedules.value.size == 1 }
+        val before = db.scheduleDao().getById("s1")!!
+        val tripBefore = db.tripDao().getById(trip.id)!!
+
+        viewModel.shiftSchedule("s1", TripTime.MIN_PER_DAY, before.updatedAt)
+        val rejected = withTimeout(5_000) { viewModel.writeEvents.first() }
+        assertTrue(rejected.contains("无法解析"))
+        assertEquals(before, db.scheduleDao().getById("s1"))
+        assertEquals(tripBefore.updatedAt, db.tripDao().getById(trip.id)!!.updatedAt)
+    }
+
+    @Test
+    fun `结束日日期无法解析时移动写入抛出明确异常`() = runBlocking {
+        val trip = tripRepository.create("坏结束日期行程", null, "bad-date", listOf("p1"))
+        val (row, tripVersion) = tripRepository.addScheduleVersioned(
+            TestDb.schedule("s1", trip.id, "p1", "2026-12-20", 540, 600),
+            trip.updatedAt,
+        )
+        val rejected = try {
+            tripRepository.shiftScheduleWithinTripVersioned(row.copy(planDate = "2026-12-21"), row.updatedAt)
+            null
+        } catch (e: InvalidScheduleException) {
+            e
+        }
+        assertTrue(rejected != null)
+        assertTrue(rejected!!.message.orEmpty().contains("结束日期无法解析"))
+        assertEquals(row, db.scheduleDao().getById("s1"))
+        assertEquals(tripVersion, db.tripDao().getById(trip.id)!!.updatedAt)
     }
 
     @Test
@@ -365,8 +682,8 @@ class TripTimelineWritePathTest {
 
         assertTrue("应保留最近提示：实际 ${events.size}", events.size <= 64 && events.isNotEmpty())
         assertTrue(
-            "除最新提示外的保留事件都应来自跨天交换：$events",
-            events.dropLast(1).all { it.contains("跨天") },
+            "除最新提示外的保留事件都应来自跨天交换或移动成功：$events",
+            events.dropLast(1).all { it.contains("跨天") || it.contains("已移动至") },
         )
         assertEquals(
             "缓冲满时应保留最新提示而不是丢弃新事件",
@@ -389,11 +706,14 @@ class TripTimelineWritePathTest {
         viewModel.shiftSchedule("s1", 15)
 
         awaitUntil { viewModel.schedules.value.firstOrNull()?.schedule?.startMin == 570 }
+        awaitUntil { events.size >= 2 }
         collector.cancel()
         val row = db.scheduleDao().getById("s1")!!
         assertEquals(570, row.startMin)
         assertEquals(630, row.endMin)
-        assertTrue("连续拖动不应误报冲突：$events", events.isEmpty())
+        assertEquals("每次成功拖动都应发出移动反馈：$events", 2, events.size)
+        assertTrue("每次成功拖动都应发出移动反馈：$events", events.all { it.contains("已移动至") })
+        assertTrue("连续拖动不应误报冲突：$events", events.none { it.contains("修改") || it.contains("失败") })
     }
 
     @Test

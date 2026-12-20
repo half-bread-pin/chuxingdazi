@@ -6,6 +6,8 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -29,6 +31,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -44,6 +47,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -124,7 +135,7 @@ fun filterPlacesBySearchBars(
 
 // ---------- 界面组件 ----------
 
-private val BAR_FIELD_HEIGHT = 36.dp
+private val BAR_FIELD_HEIGHT = 48.dp
 
 /** 界面用：判断「当前实际生效」的配色是否暗色——P140 的暗色专属改色靠它，明亮模式保持原样。
  *  App 配色 = 设置页「软件显示配色」三选一（跟随系统/明亮/暗色），用户选「跟随系统」时生效主题随系统切换：
@@ -143,13 +154,14 @@ private fun SearchBarRow(
     trailing: @Composable () -> Unit,
 ) {
     val dark = isDarkScheme()
+    val modeLabel = when (bar.mode) {
+        PlaceSearchMode.NAME -> "名称"
+        PlaceSearchMode.REGION -> "地区"
+        PlaceSearchMode.CATEGORY -> "分类"
+    }
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text(
-            text = when (bar.mode) {
-                PlaceSearchMode.NAME -> "名称"
-                PlaceSearchMode.REGION -> "地区"
-                PlaceSearchMode.CATEGORY -> "分类"
-            },
+            text = modeLabel,
             fontSize = 11.5.sp,
             fontWeight = FontWeight.SemiBold,
             // 第十轮：暗色下深青 #0E7490 在黑底上看不清 → 白字 + 略加深的青底；明亮模式原样
@@ -157,7 +169,12 @@ private fun SearchBarRow(
             modifier = Modifier
                 .clip(RoundedCornerShape(8.dp))
                 .background(if (dark) PrimaryBright.copy(alpha = 0.18f) else Primary.copy(alpha = 0.08f))
-                .clickable {
+                .heightIn(min = BAR_FIELD_HEIGHT)
+                .semantics {
+                    contentDescription = "切换搜索方式"
+                    stateDescription = modeLabel
+                }
+                .clickable(role = Role.Button) {
                     onBarChange(
                         when (bar.mode) {
                             PlaceSearchMode.NAME -> bar.copy(mode = PlaceSearchMode.REGION)
@@ -205,15 +222,15 @@ private fun SearchBarRow(
                         }
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "修改",
+                            text = "修改分类筛选",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Medium,
                             color = Primary,
                             modifier = Modifier
                                 .clip(RoundedCornerShape(7.dp))
                                 .border(1.dp, Primary.copy(alpha = 0.5f), RoundedCornerShape(7.dp))
-                                .clickable { showSheet = true }
-                                .padding(horizontal = 10.dp, vertical = 3.dp),
+                                .clickable(role = Role.Button) { showSheet = true }
+                                .padding(horizontal = 10.dp, vertical = 12.dp),
                         )
                     }
                 }
@@ -256,15 +273,15 @@ private fun SearchBarRow(
                         }
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "修改",
+                            text = "修改地区筛选",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Medium,
                             color = Primary,
                             modifier = Modifier
                                 .clip(RoundedCornerShape(7.dp))
                                 .border(1.dp, Primary.copy(alpha = 0.5f), RoundedCornerShape(7.dp))
-                                .clickable { showSheet = true }
-                                .padding(horizontal = 10.dp, vertical = 3.dp),
+                                .clickable(role = Role.Button) { showSheet = true }
+                                .padding(horizontal = 10.dp, vertical = 12.dp),
                         )
                     }
                 }
@@ -304,14 +321,15 @@ fun PlaceSearchBarsSection(
                 onBarChange = { nb -> onBarsChange(bars.mapIndexed { i, b -> if (i == index) nb else b }) },
                 trailing = {
                     if (index > 0) {
-                        Icon(
-                            imageVector = Icons.Filled.Close,
-                            contentDescription = "移除该搜索栏",
-                            tint = MaterialTheme.colorScheme.outline,
-                            modifier = Modifier
-                                .size(20.dp)
-                                .clickable { onBarsChange(bars.filterIndexed { i, _ -> i != index }) },
-                        )
+                        IconButton(
+                            onClick = { onBarsChange(bars.filterIndexed { i, _ -> i != index }) },
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Close,
+                                contentDescription = "移除搜索栏 ${index + 1}",
+                                tint = MaterialTheme.colorScheme.outline,
+                            )
+                        }
                     } else if (bars.size < 3) {
                         Text(
                             text = "＋",
@@ -320,7 +338,9 @@ fun PlaceSearchBarsSection(
                             color = Primary,
                             modifier = Modifier
                                 .clip(RoundedCornerShape(8.dp))
-                                .clickable {
+                                .heightIn(min = BAR_FIELD_HEIGHT)
+                                .semantics { contentDescription = "添加搜索栏" }
+                                .clickable(role = Role.Button) {
                                     val used = bars.map { it.mode }.toSet()
                                     val nextMode = when {
                                         PlaceSearchMode.REGION !in used -> PlaceSearchMode.REGION
@@ -362,11 +382,24 @@ private fun CompactSearchField(
             singleLine = true,
             textStyle = TextStyle(fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurface),
             cursorBrush = SolidColor(Primary),
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .semantics { contentDescription = placeholder },
+            decorationBox = { innerTextField ->
+                Box(modifier = Modifier.fillMaxWidth().padding(vertical = 14.dp)) {
+                    if (value.isEmpty()) {
+                        Text(
+                            text = placeholder,
+                            fontSize = 12.5.sp,
+                            color = MaterialTheme.colorScheme.outline,
+                            maxLines = 1,
+                            modifier = Modifier.clearAndSetSemantics {},
+                        )
+                    }
+                    innerTextField()
+                }
+            },
         )
-        if (value.isEmpty()) {
-            Text(text = placeholder, fontSize = 12.5.sp, color = MaterialTheme.colorScheme.outline, maxLines = 1)
-        }
     }
 }
 
@@ -381,7 +414,7 @@ private fun FilterEntryButton(text: String, onClick: () -> Unit) {
             .clip(RoundedCornerShape(10.dp))
             .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f))
             .border(1.dp, if (dark) PrimaryBright.copy(alpha = 0.55f) else Primary.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
-            .clickable(onClick = onClick)
+            .clickable(role = Role.Button, onClick = onClick)
             .padding(horizontal = 10.dp),
         contentAlignment = Alignment.CenterStart,
     ) {
@@ -413,7 +446,7 @@ private fun BottomSheetShell(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(Color(0x52000000))
-                    .clickable(onClick = onDismiss),
+                    .pointerInput(onDismiss) { detectTapGestures { onDismiss() } },
             )
             Surface(
                 shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
@@ -422,10 +455,8 @@ private fun BottomSheetShell(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    .clickable(
-                        interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
-                        indication = null,
-                    ) {},
+                    .semantics { paneTitle = title }
+                    .pointerInput(Unit) { detectTapGestures {} },
             ) {
                 Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -505,7 +536,9 @@ private fun CategoryFilterSheet(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { if (checked) selected.remove(c.id) else selected.add(c.id) }
+                        .toggleable(checked, role = Role.Checkbox) { picked ->
+                            if (picked) selected.add(c.id) else selected.remove(c.id)
+                        }
                         .padding(vertical = 10.dp),
                 ) {
                     CheckCircle(checked)
@@ -569,7 +602,8 @@ private fun RegionFilterSheet(
                 modifier = Modifier
                     .clip(RoundedCornerShape(9.dp))
                     .background(Primary)
-                    .clickable { showAddSheet = true }
+                    .semantics { contentDescription = "添加筛选地区" }
+                    .clickable(role = Role.Button) { showAddSheet = true }
                     .padding(horizontal = 16.dp, vertical = 7.dp),
             )
             Spacer(modifier = Modifier.width(10.dp))
@@ -616,7 +650,7 @@ private fun RegionFilterSheet(
                         Spacer(modifier = Modifier.width(6.dp))
                         Icon(
                             imageVector = Icons.Filled.Close,
-                            contentDescription = "删除该地区",
+                            contentDescription = "移除 ${regionEntryLabel(entry)}",
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier
                                 .size(16.dp)
@@ -644,7 +678,9 @@ private fun RegionFilterSheet(
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(7.dp))
                                         .background(if (picked) Primary else MaterialTheme.colorScheme.surfaceVariant)
-                                        .clickable { if (picked) selected.remove(cityEntry) else selected.add(cityEntry) }
+                                        .toggleable(picked, role = Role.Checkbox) { checked ->
+                                            if (checked) selected.add(cityEntry) else selected.remove(cityEntry)
+                                        }
                                         .padding(horizontal = 8.dp, vertical = 4.dp),
                                 )
                             }
@@ -700,7 +736,7 @@ private fun RegionAddSheet(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(Color(0x66000000))
-                    .clickable(onClick = onDismiss),
+                    .pointerInput(onDismiss) { detectTapGestures { onDismiss() } },
             )
             Surface(
                 shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
@@ -709,10 +745,8 @@ private fun RegionAddSheet(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    .clickable(
-                        interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
-                        indication = null,
-                    ) {},
+                    .semantics { paneTitle = "添加筛选地区" }
+                    .pointerInput(Unit) { detectTapGestures {} },
             ) {
                 Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -757,7 +791,9 @@ private fun RegionAddSheet(
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(8.dp))
                                         .background(if (provPicked) Primary else MaterialTheme.colorScheme.surfaceVariant)
-                                        .clickable { if (provPicked) picked.remove(prov) else picked.add(prov) }
+                                        .toggleable(provPicked, role = Role.Checkbox) { checked ->
+                                            if (checked) picked.add(prov) else picked.remove(prov)
+                                        }
                                         .padding(horizontal = 12.dp, vertical = 7.dp),
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
@@ -787,7 +823,9 @@ private fun RegionAddSheet(
                                             modifier = Modifier
                                                 .clip(RoundedCornerShape(7.dp))
                                                 .background(if (cityPicked) Primary else MaterialTheme.colorScheme.surfaceVariant)
-                                                .clickable { if (cityPicked) picked.remove(cityEntry) else picked.add(cityEntry) }
+                                                .toggleable(cityPicked, role = Role.Checkbox) { checked ->
+                                                    if (checked) picked.add(cityEntry) else picked.remove(cityEntry)
+                                                }
                                                 .padding(horizontal = 8.dp, vertical = 4.dp),
                                         )
                                     }
@@ -818,7 +856,9 @@ private fun RegionAddSheet(
                                     verticalAlignment = Alignment.CenterVertically,
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clickable { if (checked) picked.remove(entry) else picked.add(entry) }
+                                        .toggleable(checked, role = Role.Checkbox) { checkedAfter ->
+                                            if (checkedAfter) picked.add(entry) else picked.remove(entry)
+                                        }
                                         .padding(vertical = 8.dp),
                                 ) {
                                     CheckCircle(checked)
@@ -858,9 +898,9 @@ private fun SheetConfirmButton(text: String, enabled: Boolean = true, onClick: (
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(44.dp)
+            .height(48.dp)
             .background(if (enabled) Primary else MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(13.dp))
-            .clickable(enabled = enabled, onClick = onClick),
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         Text(

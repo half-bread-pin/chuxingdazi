@@ -29,6 +29,47 @@ object TripScheduleRange {
         return !planDate.isBefore(start) && !endDay.isAfter(end)
     }
 
+    /**
+     * 整段移动写入用的可空边界判定。
+     *
+     * 与 [fitsWithin] 不同，允许行程只填写一侧日期：
+     * - `startDate != null`：安排开始日不得早于该日；
+     * - `endDate != null`：跨天尾日（[ScheduleEntity.spannedDays]）不得晚于该日；
+     * - 两端都为 `null`：不限制日期。
+     *
+     * 已填写边界或安排自身日期无法解析时返回 `false`，写入路径必须阻止移动并提示；
+     * 不能沿用 [fitsWithin] 的 `null` 语义静默放行。两端都未填写时不解析日期直接通过。
+     */
+    fun fitsWithinNullable(schedule: ScheduleEntity, startDate: String?, endDate: String?): Boolean =
+        violationOf(schedule, startDate, endDate) == null
+
+    /**
+     * 同 [fitsWithinNullable]，不通过时抛带具体边界提示的 [InvalidScheduleException]。
+     */
+    fun requireFitsWithinNullable(schedule: ScheduleEntity, startDate: String?, endDate: String?) {
+        violationOf(schedule, startDate, endDate)?.let { throw InvalidScheduleException(it) }
+    }
+
+    private fun violationOf(schedule: ScheduleEntity, startDate: String?, endDate: String?): String? {
+        if (startDate == null && endDate == null) return null
+        val planDate = parseDate(schedule.planDate)
+            ?: return "安排日期无法解析：移动后整段安排须在行程日期内"
+        val start = startDate?.let {
+            parseDate(it) ?: return "行程开始日期无法解析：移动后整段安排须在行程日期内"
+        }
+        val end = endDate?.let {
+            parseDate(it) ?: return "行程结束日期无法解析：移动后整段安排须在行程日期内"
+        }
+        if (start != null && planDate.isBefore(start)) {
+            return "不能移到行程开始日之前：移动后整段安排须在行程日期内"
+        }
+        val endDay = planDate.plusDays(schedule.spannedDays.toLong())
+        if (end != null && endDay.isAfter(end)) {
+            return "不能移到行程结束日之后：移动后整段安排须在行程日期内"
+        }
+        return null
+    }
+
     private fun parseDate(value: String): LocalDate? =
         runCatching { LocalDate.parse(value) }.getOrNull()
 }

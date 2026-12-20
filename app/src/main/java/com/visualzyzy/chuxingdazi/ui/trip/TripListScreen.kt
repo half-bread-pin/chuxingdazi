@@ -7,6 +7,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -22,17 +23,18 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Event
-import androidx.compose.material.icons.filled.Map
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -41,8 +43,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -52,7 +60,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.visualzyzy.chuxingdazi.data.db.entity.TripEntity
 import com.visualzyzy.chuxingdazi.ui.common.RenameResult
 import com.visualzyzy.chuxingdazi.ui.theme.Primary
-import java.time.LocalDate
 import kotlinx.coroutines.launch
 
 /** S23 行程列表：进行中 → 未来 → 未定日期 → 已结束。 */
@@ -64,7 +71,6 @@ fun TripListScreen(
     onOpenTripMap: (tripId: String) -> Unit = {},
     onNewTrip: () -> Unit,
 ) {
-    val context = LocalContext.current
     val viewModel: TripListViewModel = hiltViewModel()
     val trips by viewModel.trips.collectAsStateWithLifecycle()
     val scheduleCounts by viewModel.scheduleCountByTrip.collectAsStateWithLifecycle()
@@ -75,6 +81,8 @@ fun TripListScreen(
     var showRename by remember { mutableStateOf<TripEntity?>(null) }
     var showDeleteConfirm by remember { mutableStateOf<TripEntity?>(null) }
     var renameConflict by remember { mutableStateOf<String?>(null) }
+    var feedbackMessage by remember { mutableStateOf<String?>(null) }
+    var dialogTrigger by remember { mutableStateOf<FocusRequester?>(null) }
     // 改名提交中的行程 id：提交期间禁用确认并忽略重复点击
     var renameSubmittingId by remember { mutableStateOf<String?>(null) }
 
@@ -88,6 +96,13 @@ fun TripListScreen(
     }
 
     val today = TripTime.today()
+    val dialogOpen = menuTrip != null || showRename != null || showDeleteConfirm != null
+    LaunchedEffect(dialogOpen, dialogTrigger) {
+        if (!dialogOpen) {
+            dialogTrigger?.let { runCatching { it.requestFocus() } }
+            dialogTrigger = null
+        }
+    }
 
     Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         Column(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
@@ -109,7 +124,7 @@ fun TripListScreen(
                     fontSize = 17.sp,
                     fontWeight = FontWeight.SemiBold,
                     textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).semantics { heading() },
                 )
                 Spacer(modifier = Modifier.width(26.dp))
             }
@@ -120,6 +135,13 @@ fun TripListScreen(
                 modifier = Modifier.padding(horizontal = 16.dp),
             )
             Spacer(modifier = Modifier.height(10.dp))
+            feedbackMessage?.let { message ->
+                Text(
+                    message,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(horizontal = 16.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                )
+            }
 
             if (trips.isEmpty()) {
                 Column(
@@ -145,6 +167,7 @@ fun TripListScreen(
                         .weight(1f)
                         .padding(horizontal = 16.dp),
                     verticalArrangement = Arrangement.spacedBy(11.dp),
+                    contentPadding = PaddingValues(bottom = 80.dp),
                 ) {
                     // 列表按 S23 排序渲染：进行中 → 未来（start 升序）→ 未定日期 → 已结束（end 降序）。
                     items(
@@ -154,6 +177,9 @@ fun TripListScreen(
                         val isOngoing = viewModel.isOngoing(trip, today)
                         val schedCount = scheduleCounts[trip.id] ?: 0
                         val placeCount = placeCounts[trip.id] ?: 0
+                        val manageFocus = remember { FocusRequester() }
+                        val renameFocus = remember { FocusRequester() }
+                        val tripContext = "${trip.name}，${viewModel.dateRangeText(trip)}"
                         Surface(
                             shape = RoundedCornerShape(16.dp),
                             color = MaterialTheme.colorScheme.surface,
@@ -163,17 +189,22 @@ fun TripListScreen(
                             } else {
                                 null
                             },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .combinedClickable(
-                                    onClick = { onOpenTrip(trip.id) },
-                                    onLongClick = { menuTrip = trip },
-                                ),
+                            modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Row(
-                                modifier = Modifier.padding(12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                              Row(
+                                  modifier = Modifier.weight(1f).combinedClickable(
+                                      role = Role.Button,
+                                      onClickLabel = "打开行程",
+                                      onLongClickLabel = "管理行程",
+                                      onClick = { onOpenTrip(trip.id) },
+                                      onLongClick = {
+                                          dialogTrigger = manageFocus
+                                          menuTrip = trip
+                                      },
+                                  ).padding(12.dp),
+                                  verticalAlignment = Alignment.CenterVertically,
+                              ) {
                                 Box(
                                     modifier = Modifier
                                         .size(44.dp)
@@ -225,6 +256,23 @@ fun TripListScreen(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
+                              }
+                              IconButton(
+                                  modifier = Modifier.focusRequester(renameFocus),
+                                  onClick = {
+                                      dialogTrigger = renameFocus
+                                      renameConflict = null
+                                      feedbackMessage = null
+                                      showRename = trip
+                                  },
+                              ) { Icon(Icons.Filled.Edit, contentDescription = "改名，$tripContext") }
+                              IconButton(
+                                  modifier = Modifier.focusRequester(manageFocus),
+                                  onClick = {
+                                      dialogTrigger = manageFocus
+                                      menuTrip = trip
+                                  },
+                              ) { Icon(Icons.Filled.MoreVert, contentDescription = "管理行程，$tripContext") }
                             }
                         }
                     }
@@ -263,6 +311,7 @@ fun TripListScreen(
                 title = { Text(text = trip.name, fontSize = 16.sp) },
                 text = {
                     Column {
+                        Text(viewModel.dateRangeText(trip))
                         MenuRow("在地图上查看") {
                             menuTrip = null
                             onOpenTripMap(trip.id)
@@ -270,6 +319,7 @@ fun TripListScreen(
                         MenuRow("改名") {
                             menuTrip = null
                             renameConflict = null
+                            feedbackMessage = null
                             showRename = trips.firstOrNull { it.id == trip.id } ?: trip
                         }
                         MenuRow("删除行程", danger = true) {
@@ -285,7 +335,7 @@ fun TripListScreen(
 
         showRename?.let { trip ->
             OutlinedTextFieldCommit(
-                title = "改名",
+                title = "改名 · ${trip.name}",
                 initial = trip.name,
                 // 行程名限长与 S24 新建同口径（最多 20 字宽度语义），超长给 Toast 提示。
                 clamp = {
@@ -303,12 +353,11 @@ fun TripListScreen(
                         scope.launch {
                             try {
                                 val feedback = tripRenameUiFeedback(viewModel.rename(trip, newName))
-                                feedback.conflictMessage?.let { renameConflict = it }
-                                feedback.message?.let {
-                                    android.widget.Toast.makeText(context, it, android.widget.Toast.LENGTH_SHORT).show()
-                                }
                                 if (feedback.closeDialog) {
+                                    feedbackMessage = feedback.message
                                     showRename = null
+                                } else {
+                                    renameConflict = feedback.conflictMessage ?: feedback.message
                                 }
                             } finally {
                                 if (renameSubmittingId == targetId) renameSubmittingId = null
@@ -364,7 +413,7 @@ private fun MenuRow(text: String, danger: Boolean = false, onClick: () -> Unit) 
         color = if (danger) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            .clickable(role = Role.Button, onClick = onClick)
             .padding(vertical = 12.dp),
     )
 }
@@ -411,9 +460,11 @@ private fun OutlinedTextFieldCommit(
                 value = text,
                 onValueChange = { text = clamp(it) },
                 singleLine = true,
+                enabled = !submitting,
+                label = { Text("行程名称") },
                 isError = conflictMessage != null,
                 supportingText = if (conflictMessage != null) {
-                    { Text(conflictMessage) }
+                    { Text(conflictMessage, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
                 } else {
                     null
                 },

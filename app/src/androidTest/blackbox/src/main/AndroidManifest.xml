@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <queries>
+        <package android:name="com.visualzyzy.chuxingdazi" />
+    </queries>
+    <application android:label="出行搭子无障碍测试" />
+    <instrumentation
+        android:name="androidx.test.runner.AndroidJUnitRunner"
+        android:targetPackage="${runnerTarget}" />
+</manifest>

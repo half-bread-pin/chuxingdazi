@@ -9,6 +9,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -29,6 +32,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -46,8 +50,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.withStyle
+import com.visualzyzy.chuxingdazi.ui.privacy.AgreementLinks
+import com.visualzyzy.chuxingdazi.ui.privacy.TENCENT_PRIVACY_TEXT
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
@@ -83,6 +93,7 @@ fun SettingsScreen(
     val exportDone by viewModel.exportDone.collectAsStateWithLifecycle()
     val importDone by viewModel.importDone.collectAsStateWithLifecycle()
     val message by viewModel.message.collectAsStateWithLifecycle()
+    val importState by viewModel.importState.collectAsStateWithLifecycle()
 
     var showAbout by remember { mutableStateOf(false) }
     var showCertDialog by remember { mutableStateOf(false) }
@@ -156,14 +167,26 @@ fun SettingsScreen(
             viewModel.prepareImport(context, it)
         }
     }
-    val importPreview by viewModel.importPreview.collectAsStateWithLifecycle()
-    if (importPreview != null) {
-        val pv = importPreview!!
+    val importLoading = importState as? SettingsViewModel.ImportState.Loading
+    if (importLoading != null) {
+        val cancel = { viewModel.cancelImport(importLoading.requestId) }
         androidx.compose.material3.AlertDialog(
-            onDismissRequest = { viewModel.cancelImport() },
+            onDismissRequest = cancel,
+            title = { Text("正在读取备份") },
+            text = { Text("读取完成后将显示导入预览。") },
+            confirmButton = { TextButton(onClick = cancel) { Text("取消") } },
+        )
+    }
+
+    val importPreview = importState as? SettingsViewModel.ImportState.Preview
+    if (importPreview != null) {
+        val pv = importPreview.summary
+        val cancel = { viewModel.cancelImport(importPreview.requestId) }
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = cancel,
             title = { Text("导入预览", fontSize = 15.sp, fontWeight = FontWeight.SemiBold) },
             text = {
-                Column {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
                     Text(
                         "备份内容：点位 ${pv.backupPlaces} · 清单 ${pv.backupLists} · 行程 ${pv.backupTrips} · 安排 ${pv.backupSchedules}",
                         fontSize = 12.5.sp,
@@ -196,35 +219,40 @@ fun SettingsScreen(
             confirmButton = {
                 if (pv.hasConflicts) {
                     Row {
-                        TextButton(onClick = { viewModel.confirmImport(keepBoth = true) }) {
+                        TextButton(onClick = { viewModel.confirmImport(importPreview.requestId, keepBoth = true) }) {
                             Text("保留两者", color = MaterialTheme.colorScheme.primary)
                         }
                         Spacer(modifier = Modifier.width(4.dp))
-                        TextButton(onClick = { viewModel.confirmImport(keepBoth = false) }) {
+                        TextButton(onClick = { viewModel.confirmImport(importPreview.requestId, keepBoth = false) }) {
                             Text("覆盖", color = MaterialTheme.colorScheme.primary)
                         }
                     }
                 } else {
-                    TextButton(onClick = { viewModel.confirmImport(keepBoth = false) }) {
+                    TextButton(onClick = { viewModel.confirmImport(importPreview.requestId, keepBoth = false) }) {
                         Text("确认", color = MaterialTheme.colorScheme.primary)
                     }
                 }
             },
-            dismissButton = { TextButton(onClick = { viewModel.cancelImport() }) { Text("取消") } },
+            dismissButton = { TextButton(onClick = cancel) { Text("取消") } },
         )
     }
 
     if (showClearConfirm) {
+        val cancel = {
+            clearInput = ""
+            showClearConfirm = false
+        }
         androidx.compose.material3.AlertDialog(
-            onDismissRequest = { showClearConfirm = false },
+            onDismissRequest = cancel,
             title = { Text("清空所有数据？", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.error) },
             text = {
-                Column {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
                     Text("将删除所有点位、清单、行程与安排，且不可恢复。输入「清空」以确认：", fontSize = 12.5.sp)
                     Spacer(modifier = Modifier.height(8.dp))
                     androidx.compose.material3.OutlinedTextField(
                         value = clearInput,
                         onValueChange = { clearInput = it },
+                        label = { Text("输入「清空」") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -240,7 +268,7 @@ fun SettingsScreen(
                     },
                 ) { Text("清空", color = MaterialTheme.colorScheme.error) }
             },
-            dismissButton = { TextButton(onClick = { showClearConfirm = false }) { Text("取消") } },
+            dismissButton = { TextButton(onClick = cancel) { Text("取消") } },
         )
     }
 
@@ -291,54 +319,19 @@ fun SettingsScreen(
     }
 
     if (showPrivacy) {
-        // 腾讯协议可点击超链接（与 S01 同一组 URL；点击用系统浏览器打开）
-        val linkColor = MaterialTheme.colorScheme.primary
-        val underline = androidx.compose.ui.text.style.TextDecoration.Underline
-        val privacyText = androidx.compose.ui.text.buildAnnotatedString {
-            append(
-                "本应用不收集、不上传任何个人数据。为提供定位、搜索、地图等能力，本应用使用了腾讯位置服务开放API和腾讯地图导航SDK，" +
-                    "服务由深圳市腾讯计算机系统有限公司提供，" +
-                    "将搜集并处理网络类型、设备型号、手机屏幕密度尺寸、操作系统及版本等信息，" +
-                    "采用SSL协议加密及HTTPS传输加密技术保障安全，采取加密、去标识化等安全措施脱敏处理。\n",
-            )
-            listOf(
-                "腾讯位置服务开放API服务协议" to "https://lbs.qq.com/userAgreements/agreements/terms",
-                "腾讯地图导航sdk隐私协议" to "https://privacy.qq.com/document/preview/ba5687d1f4054fed8e108645255320f7",
-            ).forEach { (name, url) ->
-                append("\n")
-                pushStringAnnotation(tag = "URL", annotation = url)
-                withStyle(androidx.compose.ui.text.SpanStyle(color = linkColor, textDecoration = underline)) {
-                    append("《$name》")
-                }
-                pop()
-            }
-            append("\n\n其余数据全部保存在本机数据库与偏好文件中。")
-        }
         androidx.compose.material3.AlertDialog(
             onDismissRequest = { showPrivacy = false },
             title = { Text("隐私政策与第三方 SDK", fontSize = 15.sp, fontWeight = FontWeight.SemiBold) },
             text = {
-                androidx.compose.foundation.text.ClickableText(
-                    text = privacyText,
-                    style = androidx.compose.ui.text.TextStyle(
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    Text(
+                        text = "本应用不收集、不上传任何个人数据。$TENCENT_PRIVACY_TEXT",
                         fontSize = 12.5.sp,
                         lineHeight = 19.sp,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    ),
-                    onClick = { offset ->
-                        privacyText.getStringAnnotations("URL", offset, offset)
-                            .firstOrNull()
-                            ?.let { annotation ->
-                                runCatching {
-                                    context.startActivity(
-                                        Intent(Intent.ACTION_VIEW, Uri.parse(annotation.item)),
-                                    )
-                                }.onFailure {
-                                    android.widget.Toast.makeText(context, "没有可用的浏览器", android.widget.Toast.LENGTH_SHORT).show()
-                                }
-                            }
-                    },
-                )
+                    )
+                    AgreementLinks()
+                    Text("其余数据全部保存在本机数据库与偏好文件中。", fontSize = 12.5.sp)
+                }
             },
             confirmButton = { TextButton(onClick = { showPrivacy = false }) { Text("好的") } },
         )
@@ -411,23 +404,22 @@ fun SettingsScreen(
         ) {
             // 暗色模式下标题与返回箭头走 onBackground（=浅白），
             // 不依赖默认 LocalContentColor（暗色下是黑色，看不见）
-            Icon(
-                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                contentDescription = "返回",
-                tint = MaterialTheme.colorScheme.onBackground,
-                modifier = Modifier
-                    .size(26.dp)
-                    .clickable(onClick = onClose),
-            )
+            IconButton(onClick = onClose) {
+                Icon(
+                    Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = "返回地图",
+                    tint = MaterialTheme.colorScheme.onBackground,
+                )
+            }
             Text(
                 text = "设置",
                 fontSize = 17.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.onBackground,
                 textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1f).semantics { heading() },
             )
-            Spacer(modifier = Modifier.width(26.dp))
+            Spacer(modifier = Modifier.width(48.dp))
         }
 
         Column(
@@ -450,7 +442,7 @@ fun SettingsScreen(
                 }
                 Divider()
                 // 定位权限有自己的标题行——「未授权」不被误读成密钥未授权
-                SettingsRow(title = "定位权限", value = "") {}
+                Text(text = "定位权限", fontSize = 13.5.sp, modifier = Modifier.padding(top = 8.dp))
                 val (label, labelColor) = when (locPerm) {
                     SettingsViewModel.LocPerm.OK_FOREGROUND -> "仅使用期间 · 正常" to Color(0xFF1B7F3B)
                     SettingsViewModel.LocPerm.OK_ALWAYS -> "始终允许 · 正常" to Color(0xFF1B7F3B)
@@ -480,7 +472,12 @@ fun SettingsScreen(
                     Box(modifier = Modifier.size(8.dp).background(dotColor, CircleShape))
                     Spacer(modifier = Modifier.width(10.dp))
                     Text(text = label, fontSize = 13.5.sp, color = labelColor, modifier = Modifier.weight(1f))
-                    Text(text = "›", fontSize = 14.sp, color = MaterialTheme.colorScheme.outline)
+                    Text(
+            text = "›",
+            fontSize = 14.sp,
+            color = MaterialTheme.colorScheme.outline,
+            modifier = Modifier.clearAndSetSemantics {},
+        )
                 }
             }
 
@@ -501,7 +498,15 @@ fun SettingsScreen(
             SettingsCard("AI 控制") {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .toggleable(
+                            value = aiControlEnabled,
+                            enabled = !aiControlBusy,
+                            role = Role.Switch,
+                            onValueChange = { viewModel.setAiControl(context, it) },
+                        )
+                        .padding(vertical = 8.dp),
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(text = "启用 AI 控制", fontSize = 13.5.sp)
@@ -513,7 +518,7 @@ fun SettingsScreen(
                     }
                     Switch(
                         checked = aiControlEnabled,
-                        onCheckedChange = { viewModel.setAiControl(context, it) },
+                        onCheckedChange = null,
                         enabled = !aiControlBusy,
                         colors = SwitchDefaults.colors(checkedTrackColor = Primary),
                     )
@@ -533,7 +538,15 @@ fun SettingsScreen(
                 Divider()
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .toggleable(
+                            value = noticeEnabled,
+                            enabled = !noticeBusy,
+                            role = Role.Switch,
+                            onValueChange = { viewModel.setNotice(context, it) },
+                        )
+                        .padding(vertical = 8.dp),
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(text = "导航说明", fontSize = 13.5.sp)
@@ -545,7 +558,7 @@ fun SettingsScreen(
                     }
                     Switch(
                         checked = noticeEnabled,
-                        onCheckedChange = { viewModel.setNotice(context, it) },
+                        onCheckedChange = null,
                         enabled = !noticeBusy,
                         colors = SwitchDefaults.colors(checkedTrackColor = Primary),
                     )
@@ -574,8 +587,12 @@ fun SettingsScreen(
             }
 
             SettingsCard("数据") {
-                SettingsRow(title = "备份与恢复", value = if (busy) "处理中…" else "导出到 Download / 从文件导入") {
-                    // 弹出二选一
+                val dataActionsEnabled = !busy && importState == null
+                SettingsRow(
+                    title = "备份与恢复",
+                    value = if (dataActionsEnabled) "导出到 Download / 从文件导入" else "处理中…",
+                    enabled = dataActionsEnabled,
+                ) {
                     showBackupSheet = true
                 }
                 Divider()
@@ -585,7 +602,7 @@ fun SettingsScreen(
                     color = MaterialTheme.colorScheme.error,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { showClearConfirm = true }
+                        .clickable(enabled = dataActionsEnabled, role = Role.Button) { showClearConfirm = true }
                         .padding(vertical = 11.dp),
                 )
             }
@@ -607,7 +624,7 @@ fun SettingsScreen(
             onDismissRequest = { showThemeDialog = false },
             title = { Text("软件显示配色", fontSize = 15.sp, fontWeight = FontWeight.SemiBold) },
             text = {
-                Column {
+                Column(modifier = Modifier.selectableGroup()) {
                     listOf(
                         Prefs.THEME_SYSTEM to "跟随系统",
                         Prefs.THEME_LIGHT to "明亮模式",
@@ -617,7 +634,7 @@ fun SettingsScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable {
+                                .selectable(selected = themeMode == mode, role = Role.RadioButton) {
                                     viewModel.setThemeMode(context, mode)
                                     showThemeDialog = false
                                 }
@@ -642,7 +659,13 @@ fun SettingsScreen(
                                 contentAlignment = Alignment.Center,
                             ) {
                                 if (themeMode == mode) {
-                                    Text(text = "✓", fontSize = 11.sp, color = Color.White, fontWeight = FontWeight.Bold)
+                                    Text(
+                                        text = "✓",
+                                        fontSize = 11.sp,
+                                        color = Color.White,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.clearAndSetSemantics {},
+                                    )
                                 }
                             }
                             Spacer(modifier = Modifier.width(10.dp))
@@ -662,10 +685,22 @@ fun SettingsScreen(
         val backups = remember { viewModel.listBackups() }
         androidx.compose.material3.AlertDialog(
             onDismissRequest = { showBackupSheet = false },
-            title = { Text("备份与恢复", fontSize = 15.sp, fontWeight = FontWeight.SemiBold) },
+            modifier = Modifier.semantics { paneTitle = "备份与恢复" },
+            title = {
+                Text(
+                    "备份与恢复",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.semantics { heading() },
+                )
+            },
             text = {
                 Column {
-                    Text("导出全部点位/清单/行程到 Download；下方为历史备份（点按导入）。", fontSize = 12.sp, lineHeight = 16.sp)
+                    Text("导出会将全部点位、清单和行程写入 Download 的明文文件。", fontSize = 12.sp, lineHeight = 16.sp)
+                    TextButton(onClick = {
+                        showBackupSheet = false
+                        importPicker.launch(arrayOf("application/json", "text/*", "*/*"))
+                    }) { Text("从文件选择…") }
                     if (backups.isNotEmpty()) {
                         Spacer(modifier = Modifier.height(8.dp))
                         backups.take(3).forEach { (uri, name) ->
@@ -692,10 +727,7 @@ fun SettingsScreen(
                 }) { Text("导出备份", color = MaterialTheme.colorScheme.primary) }
             },
             dismissButton = {
-                TextButton(onClick = {
-                    showBackupSheet = false
-                    importPicker.launch(arrayOf("application/json", "text/*", "*/*"))
-                }) { Text("从文件选择…", color = MaterialTheme.colorScheme.primary) }
+                TextButton(onClick = { showBackupSheet = false }) { Text("关闭") }
             },
         )
     }
@@ -722,21 +754,37 @@ private fun SettingsCard(title: String, content: @Composable androidx.compose.fo
 }
 
 @Composable
-private fun SettingsRow(title: String, value: String, valueColor: Color = MaterialTheme.colorScheme.onSurfaceVariant, onClick: () -> Unit) {
+private fun SettingsRow(
+    title: String,
+    value: String,
+    valueColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .padding(vertical = 11.dp),
     ) {
         Text(text = title, fontSize = 13.5.sp, modifier = Modifier.weight(1f))
         if (value.isNotBlank()) {
             Text(text = value, fontSize = 11.5.sp, color = valueColor)
             Spacer(modifier = Modifier.width(6.dp))
-            Text(text = "›", fontSize = 14.sp, color = MaterialTheme.colorScheme.outline)
+            Text(
+            text = "›",
+            fontSize = 14.sp,
+            color = MaterialTheme.colorScheme.outline,
+            modifier = Modifier.clearAndSetSemantics {},
+        )
         } else {
-            Text(text = "›", fontSize = 14.sp, color = MaterialTheme.colorScheme.outline)
+            Text(
+            text = "›",
+            fontSize = 14.sp,
+            color = MaterialTheme.colorScheme.outline,
+            modifier = Modifier.clearAndSetSemantics {},
+        )
         }
     }
 }

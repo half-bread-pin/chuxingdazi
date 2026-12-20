@@ -10,20 +10,25 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Icon
+import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -34,10 +39,17 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -49,6 +61,13 @@ import com.visualzyzy.chuxingdazi.data.tencent.TencentSdk
 import com.visualzyzy.chuxingdazi.data.tencent.MapController
 import com.visualzyzy.chuxingdazi.data.tencent.SuggestionItem
 import com.visualzyzy.chuxingdazi.data.prefs.Prefs
+import com.visualzyzy.chuxingdazi.data.db.entity.PlaceEntity
+import com.visualzyzy.chuxingdazi.ui.filter.FilterMapInputShield
+import com.visualzyzy.chuxingdazi.ui.filter.FilterPanel
+import com.visualzyzy.chuxingdazi.ui.filter.FilterPanelSnap
+import com.visualzyzy.chuxingdazi.ui.filter.ListFilterFeedback
+import com.visualzyzy.chuxingdazi.ui.filter.ListFilterMembership
+import com.visualzyzy.chuxingdazi.ui.filter.rememberListFilterMembership
 import com.visualzyzy.chuxingdazi.ui.map.MapHost
 import com.visualzyzy.chuxingdazi.ui.theme.Primary
 import kotlin.math.asin
@@ -56,6 +75,7 @@ import kotlin.math.cos
 import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.sqrt
+import kotlinx.coroutines.CancellationException
 
 /**
  * S05b 搜索结果点位详情（P67 第四轮，视觉稿 444.png）：
@@ -73,10 +93,10 @@ import kotlin.math.sqrt
 @Composable
 fun PlacePreviewScreen(
     item: SuggestionItem,
-    inLibrary: Boolean,
     viewModel: SearchViewModel,
     onBack: () -> Unit,
     onCloseToLanding: () -> Unit,
+    onOpenExisting: (String) -> Unit = {},
     // 2026-11-19：添加浮层改独立页——本页只负责把目标点（与预填名称）交给路由层跳 s05_add_point
     onOpenAdd: (target: SuggestionItem, presetName: String) -> Unit,
 ) {
@@ -87,22 +107,14 @@ fun PlacePreviewScreen(
     // 第六轮：已有点位。第十六轮：本页筛选状态与主地图 S04 **分离**——
     // 「这次搜索要看的点」是临时视图，不再读写全局 DataStore（互不干扰，页面退出即失效）
     val places by viewModel.places.collectAsStateWithLifecycle()
+    val searchRows by viewModel.rows.collectAsStateWithLifecycle()
     var filterState by remember {
         mutableStateOf(com.visualzyzy.chuxingdazi.data.prefs.FilterState())
     }
     val categoriesById = remember(categories) { categories.associateBy { it.id } }
-    // 第十三轮（2026-11-12）：S04「按清单筛选」——开启且选中清单时加载所选清单点位 id 并集（2026-11-24 多选）
-    val filterListPlaceIds by androidx.compose.runtime.produceState<Set<String>?>(
-        initialValue = null,
-        filterState.listFilterEnabled,
-        filterState.listIds,
-    ) {
-        value = if (filterState.listFilterEnabled && filterState.listIds.isNotEmpty()) {
-            runCatching { viewModel.placeIdsInLists(filterState.listIds) }.getOrNull() ?: emptySet()
-        } else {
-            null
-        }
-    }
+    val (listMembership, retryListMembership) =
+        rememberListFilterMembership(filterState, viewModel::observeListMembership)
+    val filterListPlaceIds = (listMembership as? ListFilterMembership.Ready)?.placeIds
     val visiblePlaces = remember(places, filterState, filterListPlaceIds) {
         places.filter { p ->
             p.categoryId !in filterState.hiddenCategoryIds &&
@@ -130,6 +142,10 @@ fun PlacePreviewScreen(
     // 第六轮：筛选面板开关
     var showFilter by remember { mutableStateOf(false) }
     var mapAreaHeightPx by remember { mutableIntStateOf(0) }
+    var filterPanelHeightPx by remember { mutableIntStateOf(0) }
+    val filterCoversMap = showFilter && mapAreaHeightPx > 0 &&
+        filterPanelHeightPx >= mapAreaHeightPx * FilterPanelSnap.FULL_THRESHOLD
+    val mapControls = if (filterCoversMap) Modifier.clearAndSetSemantics {} else Modifier
 
     // 地图就绪：定位到结果点 + 落标记（AOI 面无对应能力，不画框）
     LaunchedEffect(mapReady) {
@@ -153,7 +169,7 @@ fun PlacePreviewScreen(
     val tapGeocodeEpoch = remember { intArrayOf(0) }
 
     // 系统返回键在点击信息卡弹出期间 = 取消（与 S03 P99 同语义），不退出页面
-    BackHandler(enabled = tapped != null) { tapped = null }
+    BackHandler(enabled = tapped != null && !showFilter) { tapped = null }
 
     // 打开筛选面板 → 与 S03 同规则：面板会盖住信息卡，视为放弃当前点击点位
     LaunchedEffect(showFilter) {
@@ -173,12 +189,10 @@ fun PlacePreviewScreen(
     SideEffect {
         // 第十六轮：叠点（放大也分不开的组）→ 缩放到组内点位刚好散开（本页不建散开层）
         controller.onStackTap = { ids ->
-            val pts = viewModel.places.value.filter { it.id in ids }
-                .map { com.tencent.tencentmap.mapsdk.maps.model.LatLng(it.lat, it.lng) }
-            if (pts.isNotEmpty()) {
-                val builder = com.tencent.tencentmap.mapsdk.maps.model.LatLngBounds.Builder()
-                pts.forEach { builder.include(it) }
-                controller.fitBoundsGroup(pts)
+            if (!filterCoversMap) {
+                val pts = viewModel.places.value.filter { it.id in ids }
+                    .map { com.tencent.tencentmap.mapsdk.maps.model.LatLng(it.lat, it.lng) }
+                if (pts.isNotEmpty()) controller.fitBoundsGroup(pts)
             }
         }
         controller.onPlaceMarkerClick = {
@@ -232,8 +246,9 @@ fun PlacePreviewScreen(
     ) {
         // 顶栏：返回 | 标题（名称 + 区域）| X
         Row(
-            modifier = Modifier
+            modifier = mapControls
                 .fillMaxWidth()
+                .alpha(if (filterCoversMap) 0f else 1f)
                 .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -242,7 +257,7 @@ fun PlacePreviewScreen(
                 contentDescription = "返回搜索结果",
                 modifier = Modifier
                     .size(26.dp)
-                    .clickable(onClick = onBack),
+                    .clickable(enabled = !filterCoversMap, onClick = onBack),
             )
             Spacer(modifier = Modifier.width(10.dp))
             Column(modifier = Modifier.weight(1f)) {
@@ -269,7 +284,7 @@ fun PlacePreviewScreen(
                 contentDescription = "关闭并回到最近搜索",
                 modifier = Modifier
                     .size(26.dp)
-                    .clickable(onClick = onCloseToLanding),
+                    .clickable(enabled = !filterCoversMap, onClick = onCloseToLanding),
             )
         }
 
@@ -283,63 +298,85 @@ fun PlacePreviewScreen(
             if (mapAvailable && lat != null && lng != null) {
                 MapHost(
                     controller = controller,
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = mapControls.fillMaxSize(),
                     onMapCreated = { mapReady = true },
                     onMapDisposed = { mapReady = false },
                 )
             } else {
                 Text(
                     text = "地图不可用，请先配置 AK",
-                    modifier = Modifier.align(Alignment.Center),
+                    modifier = mapControls.align(Alignment.Center),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     fontSize = 13.sp,
                 )
             }
             // 右侧 +/- 缩放 + 筛选按钮（444.jpg 红圈位置：缩放按钮下方；无绿边）
-            Column(
-                modifier = Modifier
-                    .align(Alignment.CenterEnd)
-                    .padding(end = 12.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                PreviewZoomButton("+") { controller.zoomIn() }
-                Spacer(modifier = Modifier.height(8.dp))
-                PreviewZoomButton("−") { controller.zoomOut() }
-                Spacer(modifier = Modifier.height(10.dp))
+            if (!filterCoversMap) {
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .padding(end = 12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    PreviewZoomButton("+") { controller.zoomIn() }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    PreviewZoomButton("−") { controller.zoomOut() }
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = Color.White,
+                        shadowElevation = 2.dp,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clickable {
+                                    filterPanelHeightPx = 0
+                                    showFilter = !showFilter
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Tune,
+                                contentDescription = "点位筛选",
+                                tint = Color(0xFF3D4451),
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (!showFilter && !listMembership.hasResults) {
                 Surface(
+                    modifier = Modifier.align(Alignment.TopCenter).padding(8.dp),
                     shape = RoundedCornerShape(12.dp),
-                    color = Color.White,
                     shadowElevation = 2.dp,
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(40.dp)
-                            .clickable { showFilter = !showFilter },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Tune,
-                            contentDescription = "点位筛选",
-                            tint = Color(0xFF3D4451),
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
+                    ListFilterFeedback(
+                        membership = listMembership,
+                        onRetry = retryListMembership,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    )
                 }
             }
 
             // 第六轮：S04 筛选面板（第十六轮：组件同款，但筛选状态为本页内存态，与主地图分离）
             if (showFilter) {
+                if (filterCoversMap) FilterMapInputShield()
                 Box(modifier = Modifier.align(Alignment.BottomCenter)) {
-                    com.visualzyzy.chuxingdazi.ui.filter.FilterPanel(
+                    FilterPanel(
                         filter = filterState,
                         containerHeightPx = mapAreaHeightPx,
                         visiblePlaces = visiblePlaces,
+                        listMembership = listMembership,
+                        onRetryListMembership = retryListMembership,
                         categoryInfo = categoriesById,
                         placesEmpty = places.isEmpty(),
                         provinceRows = provinceRows,
                         cityRows = cityRows,
                         unknownRegionCount = unknownRegionCount,
-                        panelHeightPx = { },
+                        panelHeightPx = { filterPanelHeightPx = it },
                         onClose = { showFilter = false },
                         onPlaceClick = { place ->
                             showFilter = false
@@ -389,7 +426,7 @@ fun PlacePreviewScreen(
             // 第八轮（2026-11-07）：pointed_information —— 单击地图弹出的点击点位信息卡（方案 A，P120）
             // 与 S03 同款视觉（P97：暗色黑底白字、无「信息」标题行）；「为该点位添加标记」=
             // 打开本页现有添加浮层并预填名称（逆地理候选）与坐标（浮层复用，不跨页）。
-            tapped?.let { t ->
+            tapped?.takeUnless { showFilter }?.let { t ->
                 val darkTheme = MaterialTheme.colorScheme.background.luminance() < 0.5f
                 val cardBg = if (darkTheme) Color.Black else Color.White
                 val titleColor = if (darkTheme) Color.White else Color(0xFF14171C)
@@ -469,26 +506,13 @@ fun PlacePreviewScreen(
                                 }
                             }
                             Spacer(modifier = Modifier.width(10.dp))
-                            Surface(
-                                shape = RoundedCornerShape(14.dp),
-                                color = Primary,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(46.dp)
-                                    .clickable(enabled = !t.loading) {
-                                        // 为该点位添加标记：跳独立页 s05_add_point，
-                                        // 目标点=被点击的点（带逆地理省份），预填名称（逆地理候选）
-                                        onOpenAdd(t.toSuggestionItem(), t.nameCandidate)
-                                    },
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Text(
-                                        text = "为该点位添加标记",
-                                        color = Color.White,
-                                        fontSize = 15.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                    )
-                                }
+                            if (!t.loading) {
+                                val target = t.toSuggestionItem()
+                                PreviewPointActions(
+                                    target, places, viewModel, onOpenExisting,
+                                    onAdd = { onOpenAdd(target, t.nameCandidate) },
+                                    modifier = Modifier.weight(1f),
+                                )
                             }
                         }
                     }
@@ -507,17 +531,17 @@ fun PlacePreviewScreen(
                 shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
                 color = MaterialTheme.colorScheme.surface,
                 shadowElevation = 8.dp,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().semantics { paneTitle = "搜索地点信息" },
             ) {
-                Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
-                    Text(text = "信息", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                Column(modifier = Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 14.dp)) {
+                    Text(text = "地点信息", fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.semantics { heading() })
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
                         text = item.name,
                         fontSize = 15.5.sp,
                         fontWeight = FontWeight.Bold,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     val tagLine = listOfNotNull(item.tag, item.district, item.city)
@@ -528,8 +552,6 @@ fun PlacePreviewScreen(
                             text = tagLine,
                             fontSize = 11.5.sp,
                             color = Primary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                     }
@@ -538,46 +560,20 @@ fun PlacePreviewScreen(
                             text = item.address!!,
                             fontSize = 11.5.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
                             lineHeight = 16.sp,
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                     }
+                    if (searchRows.orEmpty().any { row ->
+                        row.sameNameInResults && row.item.name == item.name &&
+                            row.item.lat == item.lat && row.item.lng == item.lng
+                    }) {
+                        Text("搜索结果中有同名地点，请核对城市和地址。")
+                    }
                     // 第十六轮：坐标不再进入主信息——BD09 复制到高德/系统地图会偏移；
                     // 主信息 = 名称 + tag·区域 + 地址
                     Spacer(modifier = Modifier.height(12.dp))
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(46.dp)
-                            .background(
-                                if (inLibrary) {
-                                    MaterialTheme.colorScheme.surfaceVariant
-                                } else {
-                                    Primary
-                                },
-                                RoundedCornerShape(14.dp),
-                            )
-                            .clickable(enabled = !inLibrary) {
-                                // 为该位置添加标记：跳独立页 s05_add_point（目标点=搜索结果本身）。
-                                // 2026-11-22 修复 #6：名称预填 SDK 标准名（原传空串——点信息卡路径
-                                // 一直有预填，唯独这条搜索结果路径漏了，46 个点位逐个手敲即因此起）
-                                onOpenAdd(item, item.name)
-                            },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = if (inLibrary) "已在点位库中" else "为该位置添加标记",
-                            color = if (inLibrary) {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            } else {
-                                Color.White
-                            },
-                            fontSize = 14.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    }
+                    PreviewPointActions(item, places, viewModel, onOpenExisting, onAdd = { onOpenAdd(item, item.name) })
                     Spacer(modifier = Modifier.navigationBarsPadding())
                 }
             }
@@ -616,6 +612,48 @@ fun PlacePreviewScreen(
 
     // 2026-11-19：原「添加浮层」整体迁移至独立页 s05_add_point（AddPointScreen.kt），
     // 本页两条入口都经 onOpenAdd 跳转，屏内不再有添加表单。
+}
+
+@Composable
+private fun PreviewPointActions(
+    item: SuggestionItem,
+    places: List<PlaceEntity>,
+    viewModel: SearchViewModel,
+    onOpenExisting: (String) -> Unit,
+    onAdd: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var retry by remember(item) { mutableIntStateOf(0) }
+    var lookup by remember(item, places, retry) { mutableStateOf<PlaceLookup?>(null) }
+    var failed by remember(item, places, retry) { mutableStateOf(false) }
+    LaunchedEffect(item, places, retry) {
+        try {
+            lookup = viewModel.lookupPlace(item)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            failed = true
+        }
+    }
+    Column(modifier) {
+        val match = lookup?.existing
+        when {
+            failed -> {
+                Text("未能核对点位库", modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                TextButton(onClick = { retry++ }) { Text("重新核对") }
+            }
+            lookup == null -> Text("正在核对点位库…", modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+            match != null -> {
+                Text("已在点位库中 · ${match.name}", modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                match.address?.let { Text(it) }
+                TextButton(onClick = { onOpenExisting(match.id) }) { Text("查看已有点位") }
+            }
+            else -> {
+                if (lookup?.similar?.isNotEmpty() == true) Text("点位库内有同名或附近点位，请核对。")
+                Button(onClick = onAdd, modifier = Modifier.fillMaxWidth()) { Text("为该位置添加标记") }
+            }
+        }
+    }
 }
 
 @Composable

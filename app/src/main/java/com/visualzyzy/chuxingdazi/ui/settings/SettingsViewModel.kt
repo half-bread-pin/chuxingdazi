@@ -5,19 +5,24 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.location.LocationManager
 import android.content.pm.Signature
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.visualzyzy.chuxingdazi.data.backup.BackupManager
 import com.visualzyzy.chuxingdazi.data.backup.ExportResult
+import com.visualzyzy.chuxingdazi.data.backup.ImportPreview
 import com.visualzyzy.chuxingdazi.data.backup.ImportReport
 import com.visualzyzy.chuxingdazi.data.prefs.Prefs
 import com.visualzyzy.chuxingdazi.data.repo.PlaceRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import java.security.MessageDigest
 import javax.inject.Inject
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -202,7 +207,7 @@ class SettingsViewModel @Inject constructor(
     }
 
     fun export(context: Context) {
-        if (busy.value) return
+        if (busy.value || importState.value != null) return
         busy.value = true
         viewModelScope.launch {
             try {
@@ -215,57 +220,85 @@ class SettingsViewModel @Inject constructor(
         }
     }
 
-    // ---- 导入冲突预览（确认前列出将新增 / 同 ID 冲突 / 本地独有）----
+    internal sealed interface ImportState {
+        val requestId: Long
 
-    val importPreview = MutableStateFlow<com.visualzyzy.chuxingdazi.data.backup.ImportPreview?>(null)
+        data class Loading(override val requestId: Long) : ImportState
+        data class Preview(override val requestId: Long, val summary: ImportPreview) : ImportState
+    }
+
+    private val mutableImportState = MutableStateFlow<ImportState?>(null)
+    internal val importState = mutableImportState.asStateFlow()
+    private var nextImportRequest = 0L
+    private var importLoadJob: Job? = null
     private var pendingImportText: String? = null
 
-    /** 选择备份文件后先解析出冲突预览；解析失败（格式不对）走 message。 */
-    fun prepareImport(context: Context, uri: android.net.Uri) {
-        viewModelScope.launch {
+    internal var loadImportPreview: suspend (Context, Uri) -> Pair<String, ImportPreview> = { context, uri ->
+        withContext(Dispatchers.IO) {
+            val text = context.contentResolver.openInputStream(uri)?.use {
+                it.readBytes().toString(Charsets.UTF_8)
+            } ?: throw IllegalStateException("读取文件失败")
+            text to backupManager.previewImport(text)
+        }
+    }
+    internal var persistImport: suspend (String, Boolean) -> ImportReport = { text, keepBoth ->
+        withContext(Dispatchers.IO) { backupManager.import(text, keepBoth) }
+    }
+
+    fun prepareImport(context: Context, uri: Uri) {
+        if (busy.value || importState.value != null) return
+        val request = ImportState.Loading(++nextImportRequest)
+        mutableImportState.value = request
+        importLoadJob = viewModelScope.launch {
             try {
-                val text = withContext(Dispatchers.IO) {
-                    context.contentResolver.openInputStream(uri)?.use {
-                        it.readBytes().toString(Charsets.UTF_8)
-                    } ?: throw IllegalStateException("读取文件失败")
-                }
-                val preview = withContext(Dispatchers.IO) { backupManager.previewImport(text) }
+                val (text, preview) = loadImportPreview(context, uri)
+                if (importState.value != request) return@launch
                 pendingImportText = text
-                importPreview.value = preview
-            } catch (e: Exception) {
-                message.value = "导入失败：${e.message ?: "文件格式不正确"}"
+                mutableImportState.value = ImportState.Preview(request.requestId, preview)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                if (importState.value == request) message.value = "无法读取备份，请检查文件格式后重试"
+            } finally {
+                if (importState.value == request) mutableImportState.value = null
             }
         }
     }
 
-    /** 预览确认后真正导入（文本已在内存，不再二次读文件）。 */
-    fun confirmImport(keepBoth: Boolean) {
-        val text = pendingImportText ?: return
+    fun confirmImport(requestId: Long, keepBoth: Boolean) {
         if (busy.value) return
+        val preview = importState.value as? ImportState.Preview ?: return
+        if (preview.requestId != requestId) return
+        val text = pendingImportText ?: return
         busy.value = true
-        importPreview.value = null
         pendingImportText = null
+        mutableImportState.value = null
         viewModelScope.launch {
             try {
-                val report = withContext(Dispatchers.IO) { backupManager.import(text, keepBoth) }
-                importDone.value = report
-            } catch (e: Exception) {
-                message.value = "导入失败：${e.message ?: "文件格式不正确"}"
+                importDone.value = persistImport(text, keepBoth)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                message.value = "导入失败，请检查备份后重试"
+            } finally {
+                busy.value = false
             }
-            busy.value = false
         }
     }
 
-    fun cancelImport() {
-        importPreview.value = null
+    fun cancelImport(requestId: Long) {
+        if (importState.value?.requestId != requestId) return
         pendingImportText = null
+        mutableImportState.value = null
+        importLoadJob?.cancel()
+        importLoadJob = null
     }
 
     /** Download 里的历史备份（设置页直接列，绕开系统选择器）。 */
     fun listBackups(): List<Pair<android.net.Uri, String>> = backupManager.listBackups()
 
     fun clearAll() {
-        if (busy.value) return
+        if (busy.value || importState.value != null) return
         busy.value = true
         viewModelScope.launch {
             try {

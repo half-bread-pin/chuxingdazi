@@ -10,8 +10,10 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -20,6 +22,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -31,6 +34,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -55,6 +63,9 @@ fun NewCategoryDialog(
     // S18 回传的自定义色（调用方从 savedStateHandle 流转发进来；消费后置 null）
     pendingCustomColor: String? = null,
     onConsumeCustomColor: () -> Unit = {},
+    creationNotice: String? = null,
+    createError: String? = null,
+    creating: Boolean = false,
 ) {
     // 跨页往返（S18 调色）可恢复：全部走 rememberSaveable
     var name by rememberSaveable { mutableStateOf("") }
@@ -74,17 +85,25 @@ fun NewCategoryDialog(
     }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!creating) onDismiss() },
         title = { Text(text = "新建分类") },
         text = {
-            Column {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = NameLimit.clamp(it) },
                     singleLine = true,
+                    enabled = !creating,
+                    label = { Text("分类名称") },
                     placeholder = { Text("例：咖啡馆") },
                     shape = RoundedCornerShape(11.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                    isError = createError != null,
+                    supportingText = if (createError != null) {
+                        { Text(createError, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
+                    } else null,
                 )
+                creationNotice?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                 Spacer(modifier = Modifier.height(12.dp))
                 Text(text = "图标", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(modifier = Modifier.height(6.dp))
@@ -93,25 +112,25 @@ fun NewCategoryDialog(
                 val gridScroll = rememberScrollState()
                 IconGridSections(
                     selectedKey = iconKey,
-                    onSelect = { iconKey = it },
+                    onSelect = { if (!creating) iconKey = it },
                     scrollState = gridScroll,
                     modifier = Modifier
                         .height(230.dp)
                         .verticalScroll(gridScroll),
                 )
                 Spacer(modifier = Modifier.height(12.dp))
-                Text(text = "颜色", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(text = "当前颜色 $colorHex", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(modifier = Modifier.height(6.dp))
                 // P17（2026-11-02）：10 色 FlowRow 换行（每行 5 个），保持正圆
                 FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     colorOptions.forEach { hex ->
                         val selected = hex == colorHex
                         ColorDot(
                             hex = hex,
                             selected = selected,
+                            enabled = !creating,
                             onClick = { colorHex = hex },
                         )
                     }
@@ -121,12 +140,16 @@ fun NewCategoryDialog(
                         ColorDot(
                             hex = colorHex,
                             selected = true,
+                            enabled = !creating,
                             onClick = { },
                         )
                     }
                     Box(
                         modifier = Modifier
-                            .size(28.dp)
+                            .size(48.dp)
+                            .clickable(enabled = !creating, role = Role.Button) { onPickCustomColor(colorHex) }
+                            .semantics { contentDescription = "新建颜色" }
+                            .padding(10.dp)
                             .clip(CircleShape)
                             .background(
                                 Brush.sweepGradient(
@@ -140,8 +163,7 @@ fun NewCategoryDialog(
                                     ),
                                 ),
                             )
-                            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape)
-                            .clickable { onPickCustomColor(colorHex) },
+                            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
@@ -153,39 +175,29 @@ fun NewCategoryDialog(
                     }
                 }
                 Spacer(modifier = Modifier.height(10.dp))
-                Text(
-                    text = "管理全部分类 →",
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.clickable(onClick = onOpenManager),
-                )
+                TextButton(onClick = onOpenManager, enabled = !creating) { Text("管理全部分类") }
             }
         },
         confirmButton = {
-            Text(
-                text = "创建",
-                color = if (name.isNotBlank()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier
-                    .clickable(enabled = name.isNotBlank()) { onCreate(name.trim(), iconKey, colorHex) }
-                    .padding(8.dp),
-            )
+            TextButton(enabled = name.isNotBlank() && !creating, onClick = { onCreate(name.trim(), iconKey, colorHex) }) {
+                Text(if (creating) "创建中…" else "创建")
+            }
         },
         dismissButton = {
-            Text(
-                text = "取消",
-                modifier = Modifier.clickable { onDismiss() }.padding(8.dp),
-            )
+            TextButton(enabled = !creating, onClick = onDismiss) { Text("取消") }
         },
     )
 }
 
 /** 色板圆点（28dp 正圆；选中 = 3dp 深描边，原 P17 样式）。 */
 @Composable
-private fun ColorDot(hex: String, selected: Boolean, onClick: () -> Unit) {
+private fun ColorDot(hex: String, selected: Boolean, enabled: Boolean, onClick: () -> Unit) {
     Box(
         modifier = Modifier
-            .size(28.dp)
+            .size(48.dp)
+            .selectable(selected = selected, enabled = enabled, role = Role.RadioButton, onClick = onClick)
+            .semantics { contentDescription = "色值 $hex" }
+            .padding(10.dp)
             .clip(CircleShape)
             .background(parseCategoryColorSafe(hex))
             .border(
@@ -196,7 +208,6 @@ private fun ColorDot(hex: String, selected: Boolean, onClick: () -> Unit) {
                     MaterialTheme.colorScheme.outlineVariant
                 },
                 shape = CircleShape,
-            )
-            .clickable(onClick = onClick),
+            ),
     )
 }

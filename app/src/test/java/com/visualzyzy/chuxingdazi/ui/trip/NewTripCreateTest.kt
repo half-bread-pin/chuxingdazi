@@ -67,6 +67,20 @@ class NewTripCreateTest {
     )
 
     @Test
+    fun `预填只提交已选点位的完整时段`() {
+        val hotel = PlaceTimeInput(startMin = 1400, endMin = 1510, hasEnd = true)
+        val draft = mapOf(
+            "p1" to hotel,
+            "p2" to PlaceTimeInput(startMin = 720),
+            "p3" to PlaceTimeInput(startMin = 540, endMin = 600, hasEnd = true),
+        )
+        val selected = listOf("p1", "p2", "p4")
+
+        assertEquals(mapOf("p1" to (1400 to 1510)), initialTripTimes(startDate, selected, draft))
+        assertTrue(initialTripTimes(null, selected, draft).isEmpty())
+    }
+
+    @Test
     fun `移除已删除的点位后可继续提交其余草稿`() {
         val selected = listOf("p1", "p2")
         val available = mapOf("p2" to TestDb.place("p2", "车站"))

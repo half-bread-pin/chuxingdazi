@@ -4,11 +4,23 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.lifecycle.lifecycleScope
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.semantics.semantics
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.visualzyzy.chuxingdazi.data.prefs.Prefs
 import com.visualzyzy.chuxingdazi.ui.ak.AkConfigScreen
@@ -33,7 +45,6 @@ import com.visualzyzy.chuxingdazi.ui.trip.TripMapScreen
 import com.visualzyzy.chuxingdazi.ui.trip.TripTimelineScreen
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 
 @AndroidEntryPoint
@@ -59,6 +70,13 @@ class MainActivity : ComponentActivity() {
                 },
             ) {
                 val navController = rememberNavController()
+                val activeEntry by navController.currentBackStackEntryAsState()
+                val screenName = screenTitle(activeEntry?.destination?.route ?: startRoute)
+                val feedback = remember(activeEntry) { SnackbarHostState() }
+                LaunchedEffect(activeEntry) {
+                    val message = activeEntry?.savedStateHandle?.remove<String>(PLACE_FEEDBACK)
+                    if (message != null) feedback.showSnackbar(message, withDismissAction = true)
+                }
                 // P43（2026-11-03）搜索页切换残影修复：全局改 90ms 快速淡入淡出（不再用默认长过渡），
                 // 且 NavHost 包一层 Surface（不透明背景 + 默认 contentColor），过渡期不会透出底下的地图
                 androidx.compose.material3.Surface(
@@ -67,6 +85,7 @@ class MainActivity : ComponentActivity() {
                     NavHost(
                         navController = navController,
                         startDestination = startRoute,
+                        modifier = Modifier.semantics { paneTitle = screenName },
                         enterTransition = {
                             androidx.compose.animation.fadeIn(
                                 animationSpec = androidx.compose.animation.core.tween(90),
@@ -91,11 +110,12 @@ class MainActivity : ComponentActivity() {
                     composable(ROUTE_PRIVACY) {
                         PrivacyScreen(
                             onAgreed = {
-                                // 设计文档 §7.1：同意 → 写标记 → 此时才允许初始化腾讯 SDK（隐私接口+start）→ S02
-                                lifecycleScope.launch {
-                                    Prefs.setPrivacyAgreed(applicationContext, true)
-                                    com.visualzyzy.chuxingdazi.data.tencent.TencentSdk.ensureInitialized(applicationContext, null)
-                                    navController.navigate(ROUTE_AK) { popUpTo(ROUTE_PRIVACY) { inclusive = true } }
+                                // 只有协议选择保存成功后才能初始化地图服务。
+                                Prefs.setPrivacyAgreed(applicationContext, true)
+                                com.visualzyzy.chuxingdazi.data.tencent.TencentSdk.ensureInitialized(applicationContext, null)
+                                navController.navigate(ROUTE_AK) {
+                                    popUpTo(ROUTE_PRIVACY) { inclusive = true }
+                                    launchSingleTop = true
                                 }
                             },
                             onDeclined = { finishAffinity() },
@@ -226,22 +246,15 @@ class MainActivity : ComponentActivity() {
                             lat = args.getString("lat")?.toDoubleOrNull()?.takeIf { it != 0.0 },
                             lng = args.getString("lng")?.toDoubleOrNull()?.takeIf { it != 0.0 },
                         )
-                        // 已在库判定：poi_uid 命中或同名近距（同 §14.1 #34 的规则，进详情时查一次）
-                        val inLibState = androidx.compose.runtime.remember(item) {
-                            androidx.compose.runtime.mutableStateOf(false)
-                        }
                         val searchEntry = androidx.compose.runtime.remember(item) {
                             navController.getBackStackEntry(ROUTE_SEARCH)
                         }
                         val searchVm: com.visualzyzy.chuxingdazi.ui.search.SearchViewModel =
                             androidx.hilt.navigation.compose.hiltViewModel(searchEntry)
-                        androidx.compose.runtime.LaunchedEffect(item) {
-                            inLibState.value = searchVm.isInLibrary(item)
-                        }
                         com.visualzyzy.chuxingdazi.ui.search.PlacePreviewScreen(
                             item = item,
-                            inLibrary = inLibState.value,
                             viewModel = searchVm,
+                            onOpenExisting = { placeId -> navController.navigate("s08?placeId=$placeId") },
                             onBack = { navController.popBackStack() },
                             // X：回搜索落地页（222.jpg 形态）并清空进入结果页前的输入内容
                             onCloseToLanding = {
@@ -324,6 +337,7 @@ class MainActivity : ComponentActivity() {
                             androidx.hilt.navigation.compose.hiltViewModel(searchEntry)
                         com.visualzyzy.chuxingdazi.ui.search.AddPointScreen(
                             item = target,
+                            onOpenExisting = { placeId -> navController.navigate("s08?placeId=$placeId") },
                             presetName = args.getString("presetName").orEmpty(),
                             viewModel = searchVm,
                             // 新建颜色：S18 草稿调色往返链（与本条目 savedStateHandle 交互）
@@ -336,9 +350,12 @@ class MainActivity : ComponentActivity() {
                             },
                             onClose = { navController.popBackStack() },
                             onAdded = { coords ->
-                                navController.getBackStackEntry(ROUTE_MAP).savedStateHandle
-                                    .set("added_coords", coords)
-                                navController.popBackStack(ROUTE_MAP, false)
+                                if (navController.currentBackStackEntry === entry) {
+                                    val handle = navController.getBackStackEntry(ROUTE_MAP).savedStateHandle
+                                    handle["added_coords"] = coords
+                                    handle[PLACE_FEEDBACK] = "点位已添加"
+                                    navController.popBackStack(ROUTE_MAP, false)
+                                }
                             },
                         )
                     }
@@ -357,9 +374,11 @@ class MainActivity : ComponentActivity() {
                             onClose = { navController.popBackStack() },
                             draftColorFlow = entry.savedStateHandle.getStateFlow("s18_draft_color", ""),
                             onConsumeDraftColor = { entry.savedStateHandle["s18_draft_color"] = "" },
-                            onPickDraftColor = { categoryId, initialHex ->
+                            onPickDraftColor = { categoryId, initialHex, expectedVersion ->
+                                val draft = if (categoryId == null) 1 else 0
                                 navController.navigate(
-                                    "s18?categoryId=${categoryId ?: "__draft__"}&draft=1&initial=${android.net.Uri.encode(initialHex)}",
+                                    "s18?categoryId=${categoryId ?: "__draft__"}&draft=$draft" +
+                                        "&initial=${android.net.Uri.encode(initialHex)}&version=${expectedVersion ?: 0L}",
                                 )
                             },
                         )
@@ -371,7 +390,7 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                     composable(
-                        route = "s18?categoryId={categoryId}&draft={draft}&initial={initial}",
+                        route = "s18?categoryId={categoryId}&draft={draft}&initial={initial}&version={version}",
                         arguments = listOf(
                             androidx.navigation.navArgument("categoryId") {
                                 type = androidx.navigation.NavType.StringType
@@ -386,11 +405,15 @@ class MainActivity : ComponentActivity() {
                                 nullable = true
                                 defaultValue = null
                             },
+                            androidx.navigation.navArgument("version") {
+                                type = androidx.navigation.NavType.LongType
+                                defaultValue = 0L
+                            },
                         ),
                     ) {
                         ColorPickerScreen(
                             onClose = { navController.popBackStack() },
-                            // 草稿模式（第七轮 R15/R16）：保存 = 色值写回 S09 的 savedStateHandle 并返回
+                            // 调色页返回选中的颜色，分类编辑器保留尚未提交的其他字段。
                             onDraftColor = { hex ->
                                 navController.previousBackStackEntry?.savedStateHandle?.set("s18_draft_color", hex)
                                 navController.popBackStack()
@@ -461,6 +484,13 @@ class MainActivity : ComponentActivity() {
                     ) { entry ->
                         EditPlaceScreen(
                             onClose = { navController.popBackStack() },
+                            onSaved = {
+                                if (navController.currentBackStackEntry === entry) {
+                                    navController.previousBackStackEntry?.savedStateHandle
+                                        ?.set(PLACE_FEEDBACK, "点位已保存")
+                                    navController.popBackStack()
+                                }
+                            },
                             onAdjustCoords = { placeId ->
                                 navController.navigate("s06?editPlaceId=$placeId")
                             },
@@ -508,9 +538,10 @@ class MainActivity : ComponentActivity() {
                             onOpenTripMap = { tripId ->
                                 navController.navigate("s26_tripmap?tripId=$tripId")
                             },
-                            onWalkThisDay = { tripId, date, originFromSchedule ->
+                            onWalkThisDay = { tripId, date, originFromSchedule, tripVersion ->
                                 navController.navigate(
-                                    "s10_route?fromTripId=$tripId&date=$date&originFromSchedule=$originFromSchedule",
+                                    "s10_route?fromTripId=$tripId&date=$date&originFromSchedule=$originFromSchedule" +
+                                        "&tripVersion=$tripVersion",
                                 )
                             },
                             onOpenPacking = { id ->
@@ -540,7 +571,7 @@ class MainActivity : ComponentActivity() {
                     // M9 路线：S10 路线规划 / S11 选择途经点 / S26 行程地图
                     composable(
                         route = "s10_route?fromTripId={fromTripId}&date={date}&destPlaceId={destPlaceId}" +
-                            "&originFromSchedule={originFromSchedule}",
+                            "&originFromSchedule={originFromSchedule}&tripVersion={tripVersion}",
                         arguments = listOf(
                             androidx.navigation.navArgument("fromTripId") {
                                 type = androidx.navigation.NavType.StringType
@@ -561,6 +592,10 @@ class MainActivity : ComponentActivity() {
                                 type = androidx.navigation.NavType.StringType
                                 nullable = true
                                 defaultValue = null
+                            },
+                            androidx.navigation.navArgument("tripVersion") {
+                                type = androidx.navigation.NavType.LongType
+                                defaultValue = 0L
                             },
                         ),
                     ) {
@@ -658,12 +693,48 @@ class MainActivity : ComponentActivity() {
                         )
                     }
                 }
+                    Box(
+                        modifier = Modifier.fillMaxSize().navigationBarsPadding().imePadding(),
+                        contentAlignment = Alignment.BottomCenter,
+                    ) {
+                        SnackbarHost(hostState = feedback)
+                    }
                 }
             }
         }
     }
 
     private companion object {
+        const val PLACE_FEEDBACK = "place_feedback"
+
+        // 只播报页面用途，路由参数可能包含位置、名称和内部标识。
+        fun screenTitle(route: String): String = when (route.substringBefore('?')) {
+            ROUTE_PRIVACY -> "隐私与服务协议"
+            ROUTE_AK -> "配置地图密钥"
+            ROUTE_MAP -> "主地图"
+            ROUTE_SEARCH -> "搜索地点"
+            "s05_preview" -> "地点详情"
+            "s05_add_point" -> "添加点位"
+            "s06" -> "地图选点"
+            "s08" -> "编辑点位"
+            ROUTE_CATEGORY_MANAGE -> "分类管理"
+            "s18" -> "调整颜色"
+            ROUTE_TRIP_LIST -> "行程列表"
+            ROUTE_NEW_TRIP -> "新建行程"
+            "s14_timeline" -> "行程时间轴"
+            ROUTE_TRAVEL_SUPPLIES -> "物资清单"
+            ROUTE_ROUTE -> "路线规划"
+            ROUTE_PREVIEW -> "路线预览"
+            ROUTE_WAYPOINTS -> "选择途经点"
+            "s21_point_search" -> "路线搜点"
+            ROUTE_SETTINGS -> "设置"
+            ROUTE_LISTS -> "清单管理"
+            "s28_listdetail" -> "清单详情"
+            ROUTE_MARKERS -> "标记管理"
+            "s26_tripmap" -> "行程地图"
+            else -> "我的出行搭子"
+        }
+
         const val ROUTE_PRIVACY = "s01_privacy"
         const val ROUTE_AK = "s02_ak"
         const val ROUTE_MAP = "s03_map"

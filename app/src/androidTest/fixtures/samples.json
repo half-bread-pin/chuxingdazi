@@ -1,0 +1,100 @@
+{
+  "T01": {
+    "t01Name": "虚构双桥馆",
+    "t01TargetAddress": "虚构云雀路",
+    "t01OtherAddress": "虚构绒云路",
+    "t01Category": "景点",
+    "t01List": "虚构双桥清单",
+    "t01Visited": "false"
+  },
+  "T02": {
+    "t02Name": "虚构双桥馆",
+    "t02Address": "虚构云雀路",
+    "t02List": "虚构双桥清单",
+    "t02OldNote": "虚构旧备注",
+    "t02NewNote": "虚构新备注"
+  },
+  "T03": {
+    "t03NeighborList": "虚构双桥清单",
+    "t03NewList": "虚构新清单",
+    "t03RenamedList": "虚构晨光清单"
+  },
+  "T04": {
+    "t04List": "虚构双桥清单",
+    "t04Name": "虚构西园",
+    "t04Address": "虚构鸣沙路",
+    "t04Category": "景点"
+  },
+  "T05": {
+    "t05Query": "上海图书馆东馆",
+    "t05SavedName": "虚构东书馆",
+    "t05List": "虚构双桥清单"
+  },
+  "T06": {
+    "t06List": "虚构双桥清单",
+    "t06Name": "虚构双桥馆",
+    "t06Address": "虚构云雀路"
+  },
+  "T07": {
+    "t07Category": "虚构彩园"
+  },
+  "T08": {
+    "t08Trip": "虚构新程"
+  },
+  "T09": {
+    "t09Trip": "虚构初程",
+    "t09Place": "虚构北站",
+    "t09Address": "虚构晴川路",
+    "t09Start": "2026-12-19",
+    "t09End": "2026-12-20"
+  },
+  "T10": {
+    "t10Trip": "虚构双程",
+    "t10Place": "虚构东站",
+    "t10Date": "2026-12-21"
+  },
+  "T11": {
+    "t11Trip": "虚构物资行",
+    "t11Item": "虚构水壶",
+    "t11Date": "2026-12-22"
+  },
+  "T12": {
+    "t12Trip": "虚构图览",
+    "t12FirstPlace": "虚构西园",
+    "t12SecondPlace": "虚构南店",
+    "t12Start": "2026-12-23",
+    "t12End": "2026-12-24"
+  },
+  "T13": {
+    "t13Start": "虚构北站",
+    "t13StartContext": "虚构晴川路 · 交通",
+    "t13End": "虚构东站",
+    "t13EndContext": "虚构白榆路 · 交通"
+  },
+  "T14": {
+    "t14Start": "虚构北站",
+    "t14StartContext": "虚构晴川路 · 交通",
+    "t14End": "虚构东站",
+    "t14EndContext": "虚构白榆路 · 交通",
+    "t14First": "虚构西园",
+    "t14FirstContext": "景点 · 上海市-上海",
+    "t14Second": "虚构南店",
+    "t14SecondContext": "购物 · 上海市-上海"
+  },
+  "T15": {
+    "t15Start": "虚构北站",
+    "t15StartContext": "虚构晴川路 · 交通",
+    "t15End": "虚构东站",
+    "t15EndContext": "虚构白榆路 · 交通"
+  },
+  "T16": {
+    "t16Trip": "虚构南北行",
+    "t16TripRange": "2026年12月26日至2026年12月27日 · 2 天",
+    "t16Date": "2026-12-27",
+    "t16Weekday": "周日",
+    "t16Start": "虚构北站",
+    "t16StartTime": "09:15",
+    "t16End": "虚构东站",
+    "t16EndTime": "13:25"
+  }
+}

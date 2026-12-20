@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -26,6 +27,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -60,16 +66,18 @@ fun TemplateFieldCell(
     modifier: Modifier = Modifier,
 ) {
     Column(modifier = modifier) {
+        val usesPicker = def.type in setOf(FieldType.DATETIME, FieldType.TIME_RANGE, FieldType.BUSINESS_HOURS)
         Text(
             text = def.label,
             fontSize = 11.5.sp,
             lineHeight = 14.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = if (usesPicker) Modifier else Modifier.clearAndSetSemantics {},
         )
         Spacer(modifier = Modifier.height(4.dp))
         when (def.type) {
-            FieldType.DATETIME -> DatetimeCell(value, onValueChange)
-            FieldType.TIME_RANGE -> TimeRangeCell(value, onValueChange)
+            FieldType.DATETIME -> DatetimeCell(value, onValueChange, def.label)
+            FieldType.TIME_RANGE -> TimeRangeCell(value, onValueChange, def.label)
             FieldType.BUSINESS_HOURS -> BusinessHoursCell(value, onValueChange)
             else -> TextCell(def, value, onValueChange)
         }
@@ -122,7 +130,7 @@ private fun TextCell(def: FieldDef, value: String, onValueChange: (String) -> Un
             null
         },
         shape = RoundedCornerShape(11.dp),
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().semantics { contentDescription = def.label },
     )
 }
 
@@ -134,6 +142,7 @@ internal fun PickFieldBox(
     onClick: () -> Unit,
     onClear: () -> Unit,
     modifier: Modifier = Modifier,
+    actionLabel: String = placeholder,
 ) {
     Box(modifier = modifier.fillMaxWidth()) {
         OutlinedTextField(
@@ -148,31 +157,37 @@ internal fun PickFieldBox(
                 )
             },
             shape = RoundedCornerShape(11.dp),
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().clearAndSetSemantics {},
         )
         Box(
             modifier = Modifier
                 .matchParentSize()
-                .clickable(onClick = onClick),
+                .semantics {
+                    contentDescription = actionLabel
+                    stateDescription = display.ifBlank { "未设置" }
+                }
+                .clickable(role = Role.Button, onClick = onClick),
         )
         if (display.isNotEmpty()) {
-            Text(
-                text = "×",
-                fontSize = 16.sp,
-                lineHeight = 20.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            IconButton(
+                onClick = onClear,
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
-                    .clickable(onClick = onClear)
-                    .padding(horizontal = 14.dp, vertical = 8.dp),
-            )
+                    .semantics { contentDescription = "清空$actionLabel" },
+            ) {
+                Text(
+                    text = "×",
+                    fontSize = 16.sp,
+                    modifier = Modifier.clearAndSetSemantics {},
+                )
+            }
         }
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun DatetimeCell(value: String, onValueChange: (String) -> Unit) {
+private fun DatetimeCell(value: String, onValueChange: (String) -> Unit, label: String) {
     val display = datetimeDisplayText(value)
     var showDate by remember { mutableStateOf(false) }
     var showTime by remember { mutableStateOf(false) }
@@ -181,6 +196,7 @@ private fun DatetimeCell(value: String, onValueChange: (String) -> Unit) {
 
     PickFieldBox(
         display = display,
+        actionLabel = label,
         placeholder = fieldPlaceholder(FieldType.DATETIME),
         onClick = { showDate = true },
         onClear = { onValueChange("") },
@@ -221,7 +237,7 @@ private fun DatetimeCell(value: String, onValueChange: (String) -> Unit) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun TimeRangeCell(value: String, onValueChange: (String) -> Unit) {
+private fun TimeRangeCell(value: String, onValueChange: (String) -> Unit, label: String) {
     val context = LocalContext.current
     var showStart by remember { mutableStateOf(false) }
     var showEnd by remember { mutableStateOf(false) }
@@ -229,6 +245,7 @@ private fun TimeRangeCell(value: String, onValueChange: (String) -> Unit) {
     val (initStart, initEnd) = parseRange(value)
 
     PickFieldBox(
+        actionLabel = label,
         display = value,
         placeholder = fieldPlaceholder(FieldType.TIME_RANGE),
         onClick = { showStart = true },

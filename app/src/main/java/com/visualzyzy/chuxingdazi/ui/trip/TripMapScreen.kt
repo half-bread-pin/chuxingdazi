@@ -1,5 +1,6 @@
 package com.visualzyzy.chuxingdazi.ui.trip
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -9,31 +10,45 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -44,9 +59,9 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.platform.LocalLifecycleOwner
-import com.tencent.tencentmap.mapsdk.maps.MapView
 import com.tencent.tencentmap.mapsdk.maps.model.LatLng
 import com.visualzyzy.chuxingdazi.data.tencent.RouteMapController
+import com.visualzyzy.chuxingdazi.ui.common.fullDateText
 import com.visualzyzy.chuxingdazi.ui.theme.Primary
 
 /** S26 行程地图（§6 S26）：按天分段连线（顺序图，细虚线）+ 全程连续编号节点。
@@ -102,22 +117,45 @@ fun TripMapScreen(
     val trip by viewModel.trip.collectAsStateWithLifecycle()
     val nodes by viewModel.nodes.collectAsStateWithLifecycle()
     val unscheduledCount by viewModel.unscheduledCount.collectAsStateWithLifecycle()
+    val loading by viewModel.loading.collectAsStateWithLifecycle()
+    val tripStart by viewModel.startDate.collectAsStateWithLifecycle()
 
     val mapController = remember { RouteMapController() }
     var mapRetryToken by remember { mutableStateOf(0) }
     val mapState = com.visualzyzy.chuxingdazi.ui.map.rememberTencentMapState(context, mapRetryToken)
     var mapAttached by remember(mapState) { mutableStateOf(false) }
-    var selectedDay by remember { mutableStateOf<Int?>(null) }
-    var selectedNode by remember { mutableStateOf<TripMapNode?>(null) }
-    // 地图画布已避让系统导航条，按天筛选的 fitTo 底部只需为天芯片面板与提示行留位（120dp）。
-    val density = LocalDensity.current
+    var selectedDay by rememberSaveable { mutableStateOf<Int?>(null) }
+    var selectedNodeId by rememberSaveable { mutableStateOf<String?>(null) }
+    var panelHeight by remember { mutableStateOf(0) }
+    val listState = rememberLazyListState()
 
     // 2026-11-23 #6 三次改定：days = 各节点所属天集合的并集去重排序（合并节点横跨两天）
     val days = remember(nodes) { nodes.flatMap { it.dayOffsets }.distinct().sorted() }
-    val tripStart = TripTime.tripStart(trip?.startDate)
+    val visibleNodes = remember(nodes, selectedDay) { tripMapOrderedNodes(nodes, selectedDay) }
+    val selectedNode = nodes.firstOrNull { it.scheduleId == selectedNodeId }
+    val panelNodes = selectedNode?.let { listOf(IndexedValue(nodes.indexOf(it), it)) } ?: visibleNodes
+    val dayTitle = selectedDay?.let {
+        "第 ${it + 1} 天 · ${fullDateText(tripStart.plusDays(it.toLong()))}"
+    } ?: "全部"
 
-    mapController.onMarkerTap = { index ->
-        selectedNode = nodes.getOrNull(index)
+    fun selectNode(scheduleId: String?) {
+        val previousNodeId = selectedNodeId
+        if (scheduleId == previousNodeId) return
+
+        val targetIndex = if (scheduleId == null) {
+            visibleNodes.indexOfFirst { it.value.scheduleId == previousNodeId }.coerceAtLeast(0)
+        } else {
+            0
+        }
+        selectedNodeId = scheduleId
+        listState.requestScrollToItem(targetIndex)
+    }
+
+    mapController.onMarkerTap = { index -> selectNode(nodes.getOrNull(index)?.scheduleId) }
+    BackHandler(enabled = selectedNode != null) { selectNode(null) }
+
+    LaunchedEffect(selectedDay) {
+        if (visibleNodes.isNotEmpty()) listState.scrollToItem(0)
     }
 
     // 画图
@@ -132,7 +170,7 @@ fun TripMapScreen(
     //   不刺出不回环）+ 仅首末端点半透明带编号（中间点不画）；重合去重：
     //   ① nodeId 已画过跳过 ② 节点属选中天跳过（全量标记已在位）③ 同点位兜底；
     //   不重合的端点就是普通半透明编号点，无任何特殊处理。
-    LaunchedEffect(mapAttached, nodes, selectedDay) {
+    LaunchedEffect(mapAttached, nodes, selectedDay, visibleNodes) {
         if (!mapAttached) return@LaunchedEffect
         mapController.clear()
         if (nodes.isEmpty()) return@LaunchedEffect
@@ -155,7 +193,7 @@ fun TripMapScreen(
                 )
             }
             // 全量连续编号节点（每节点只渲染一次）
-            nodes.forEachIndexed { index, node ->
+            visibleNodes.forEach { (index, node) ->
                 mapController.addNodeMarker(
                     lat = node.lat,
                     lng = node.lng,
@@ -166,17 +204,15 @@ fun TripMapScreen(
         } else {
             val day = selDay
             // 选中天：直线细虚线 alpha=100、宽 5dp（同「全部」态样式，不用曲线）+ 全量编号点
-            val selNodes = nodes.filter { day in it.dayOffsets }
-            if (selNodes.size >= 2) {
+            if (visibleNodes.size >= 2) {
                 mapController.showSchematicRoute(
-                    selNodes.map { LatLng(it.lat, it.lng) },
+                    visibleNodes.map { (_, node) -> LatLng(node.lat, node.lng) },
                     dayColor(days.indexOf(day)),
                     100,
                     5f,
                 )
             }
-            selNodes.forEach { node ->
-                val gid = indexOfId[node.scheduleId] ?: return@forEach
+            visibleNodes.forEach { (gid, node) ->
                 mapController.addNodeMarker(
                     lat = node.lat,
                     lng = node.lng,
@@ -200,7 +236,7 @@ fun TripMapScreen(
             // 端点分支自己画过的 placeId，属选中天的节点 11 被闸门跳过、placeId 未登记，
             // 同点位的节点 18 空心环就叠画在实心盘上。先把选中天全部 placeId 坑位占住：
             // 已被选中天满色实心标记的点位，其他天端点不再叠画（点位信息由选中天标记承担）。
-            selNodes.forEach { node -> drawnEndpointPlaceIds.add(node.placeId) }
+            visibleNodes.forEach { (_, node) -> drawnEndpointPlaceIds.add(node.placeId) }
             days.filter { it != day }.forEach { otherDay ->
                 val otherNodes = nodes.filter { otherDay in it.dayOffsets }
                 if (otherNodes.size >= 2) {
@@ -229,27 +265,20 @@ fun TripMapScreen(
             }
         }
 
-        // 视野：选天 = 集合包含筛当天点；全部 = 全程（2026-11-22 #7 的 bottomPad 保留，
-        // 2026-11-23 #7 起不再叠加导航条高度——画布已避让）
-        val fitTargets = if (selDay != null) {
-            nodes.filter { selDay in it.dayOffsets }
-        } else {
-            nodes
-        }
-        if (fitTargets.isNotEmpty()) {
-            val bottomPad = if (selectedDay != null) {
-                with(density) { 120.dp.toPx() }.toInt()
-            } else {
-                120
-            }
-            mapController.fitTo(fitTargets.map { LatLng(it.lat, it.lng) }, 120, bottomPad)
-        }
+    }
+    LaunchedEffect(mapAttached, visibleNodes, panelHeight) {
+        if (!mapAttached || visibleNodes.isEmpty()) return@LaunchedEffect
+        mapController.fitTo(
+            visibleNodes.map { (_, node) -> LatLng(node.lat, node.lng) },
+            120,
+            panelHeight.coerceAtLeast(120),
+        )
     }
 
     Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         when (val state = mapState) {
             is com.visualzyzy.chuxingdazi.ui.map.TencentMapState.Loading -> {
-                Box(modifier = Modifier.fillMaxSize())
+                Text(text = "地图加载中…", modifier = Modifier.align(Alignment.Center))
             }
 
             is com.visualzyzy.chuxingdazi.ui.map.TencentMapState.Failed -> {
@@ -311,178 +340,204 @@ fun TripMapScreen(
             }
         }
 
-        // 顶部提示条（§6 S26：直线不是实际路线）
-        Text(
-            text = "连线只表示先后顺序，不是实际路线",
-            fontSize = 10.sp,
-            color = Color.White,
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .statusBarsPadding()
-                .padding(top = 64.dp)
-                .background(Color(0x99000000), RoundedCornerShape(10.dp))
-                .padding(horizontal = 10.dp, vertical = 4.dp),
-        )
-
-        // 顶部悬浮卡
-        Surface(
-            shape = RoundedCornerShape(16.dp),
-            color = MaterialTheme.colorScheme.surface,
-            shadowElevation = 3.dp,
+        // 顶部悬浮卡与提示条按纵向自然排布，字体放大时提示条仍随标题卡下移且不被遮挡
+        Column(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .fillMaxWidth()
-                .statusBarsPadding()
-                .padding(horizontal = 14.dp, vertical = 8.dp),
+                .statusBarsPadding(),
+            horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(10.dp)) {
-                Box(
-                    modifier = Modifier
-                        .size(30.dp)
-                        .background(MaterialTheme.colorScheme.surfaceVariant, CircleShape)
-                        .clickable(onClick = onClose),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(text = "←", fontSize = 14.sp)
-                }
-                Spacer(modifier = Modifier.width(10.dp))
-                Column(modifier = Modifier.weight(1f)) {
+            // 顶部悬浮卡
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surface,
+                shadowElevation = 3.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(10.dp)) {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .background(MaterialTheme.colorScheme.surfaceVariant, CircleShape)
+                            .semantics { contentDescription = "返回" }
+                            .clickable(role = Role.Button, onClick = onClose),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(text = "←", fontSize = 14.sp, modifier = Modifier.clearAndSetSemantics { })
+                    }
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = trip?.name?.let { "行程地图 · $it" } ?: "行程地图",
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.semantics { heading() },
+                        )
+                        Text(
+                            text = tripDateRangeLine(trip?.startDate, trip?.endDate),
+                            fontSize = 10.5.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     Text(
-                        text = trip?.name ?: "…",
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = tripDateRangeLine(trip?.startDate, trip?.endDate),
-                        fontSize = 10.5.sp,
+                        text = "${nodes.size} 个点位",
+                        fontSize = 11.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                Text(
-                    text = "${nodes.size} 个点位",
-                    fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
             }
+
+            // 顶部提示条（§6 S26：直线不是实际路线）
+            Text(
+                text = "连线只表示先后顺序，不是实际路线",
+                fontSize = 10.sp,
+                color = Color.White,
+                modifier = Modifier
+                    .background(Color(0x99000000), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+            )
         }
 
-        // 底部面板：天芯片 + 提示
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
+                .navigationBarsPadding()
+                .onSizeChanged { panelHeight = it.height }
                 .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp))
-                .padding(14.dp)
-                .navigationBarsPadding(),
+                .padding(horizontal = 14.dp, vertical = 8.dp),
         ) {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                modifier = Modifier.horizontalScroll(rememberScrollState()).selectableGroup(),
             ) {
-                DayChip(label = "全部", color = null, selected = selectedDay == null) { selectedDay = null }
+                DayChip(label = "全部", color = null, selected = selectedDay == null) {
+                    if (selectedDay == null) {
+                        selectNode(null)
+                    } else {
+                        selectedNodeId = null
+                    }
+                    selectedDay = null
+                }
                 days.forEachIndexed { idx, day ->
                     DayChip(
-                        label = "第 ${day + 1} 天",
+                        label = "第 ${day + 1} 天 · ${fullDateText(tripStart.plusDays(day.toLong()))}",
                         color = dayColor(idx),
                         selected = selectedDay == day,
-                    ) { selectedDay = if (selectedDay == day) null else day }
+                    ) {
+                        selectedNodeId = null
+                        selectedDay = if (selectedDay == day) null else day
+                    }
                 }
             }
-            Spacer(modifier = Modifier.height(8.dp))
-            if (unscheduledCount > 0) {
+            if (!loading) {
                 Text(
-                    text = "还有 $unscheduledCount 个点位没排时间 · 点标记可看详情",
-                    fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            } else {
-                Text(
-                    text = "点任一标记可看详情 · 双指缩放",
-                    fontSize = 11.sp,
+                    text = "待安排 $unscheduledCount 个点位",
+                    fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-        }
 
-        // 空态
-        if (nodes.isEmpty()) {
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                modifier = Modifier.align(Alignment.Center),
-            ) {
-                Text(text = "这趟还没排点位", fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Spacer(modifier = Modifier.height(10.dp))
-                Text(
-                    text = "去时间轴排",
-                    fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.primary,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier
-                        .background(Primary.copy(alpha = 0.08f), RoundedCornerShape(12.dp))
-                        .clickable(onClick = onClose)
-                        .padding(horizontal = 14.dp, vertical = 8.dp),
-                )
-            }
-        }
-
-        // 节点简卡
-        selectedNode?.let { node ->
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.surface,
-                shadowElevation = 6.dp,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    // 2026-11-23 #7：避让系统导航条（先让位再留 14dp 边距——与顶部悬浮卡
-                    // statusBarsPadding 在前的写法对称，卡片整体不进按键栏区域）
-                    .navigationBarsPadding()
-                    .padding(14.dp),
-            ) {
-                Column(modifier = Modifier.padding(14.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+            when {
+                panelNodes.isNotEmpty() -> {
+                    if (selectedNode == null) {
                         Text(
-                            text = node.name,
-                            fontSize = 14.5.sp,
+                            text = "$dayTitle · 点位顺序（${visibleNodes.size} 个）",
+                            fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Text(
-                            text = "✕",
-                            fontSize = 14.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier
-                                .clickable { selectedNode = null }
-                                .padding(6.dp),
+                            modifier = Modifier.padding(vertical = 4.dp).semantics { heading() },
                         )
                     }
-                    Spacer(modifier = Modifier.height(4.dp))
-                    // 2026-11-23 #6：显示口径 = 次日早段（合并点 dayOffsets 末位）的天与出发时刻
-                    Text(
-                        text = "第 ${node.dayOffsets.last() + 1} 天 · " +
-                            TripTime.dateText(tripStart.plusDays(node.dayOffsets.last().toLong())) +
-                            " ${TripTime.minutesText(node.startMin)} 出发",
-                        fontSize = 11.5.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    // 2026-11-23 #6 可选加分项：合并点补一行过夜段（A）起止
-                    if (node.overnightStartAbs != null && node.overnightEndAbs != null) {
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            text = "过夜 ${absDateTimeText(tripStart, node.overnightStartAbs)} – " +
-                                absDateTimeText(tripStart, node.overnightEndAbs),
-                            fontSize = 9.sp,
-                            lineHeight = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxWidth().heightIn(max = 156.dp).semantics {
+                            selectedNode?.let { paneTitle = "点位详情 · ${it.name}" }
+                        },
+                    ) {
+                        items(panelNodes, key = { it.value.scheduleId }) { (index, node) ->
+                            val expanded = selectedNodeId == node.scheduleId
+                            TripMapPointRow(index, node, tripStart, expanded) {
+                                selectNode(if (expanded) null else node.scheduleId)
+                            }
+                        }
                     }
+                }
+                loading -> Text("正在读取行程点位…")
+                else -> {
+                    Text("这趟还没排点位", fontSize = 14.sp)
+                    TextButton(onClick = onClose) { Text("去时间轴排") }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun TripMapPointRow(
+    index: Int,
+    node: TripMapNode,
+    tripStart: java.time.LocalDate,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+) {
+    val closeLabel = "关闭点位详情"
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .semantics {
+                if (expanded) {
+                    heading()
+                    stateDescription = "点位详情已展开"
+                }
+            }
+            .clickable(
+                role = Role.Button,
+                onClickLabel = if (expanded) closeLabel else "查看点位详情",
+                onClick = onToggle,
+            )
+            .padding(vertical = 6.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = "编号 ${index + 1} · ${node.name}",
+                fontWeight = if (expanded) FontWeight.SemiBold else FontWeight.Medium,
+                modifier = Modifier.weight(1f),
+            )
+            if (expanded) {
+                Text(
+                    text = closeLabel,
+                    color = MaterialTheme.colorScheme.primary,
+                    style = MaterialTheme.typography.labelLarge,
+                    modifier = Modifier.padding(start = 12.dp, top = 8.dp, bottom = 8.dp),
+                )
+            }
+        }
+        TripMapNodeTimes(node, tripStart)
+    }
+}
+
+@Composable
+private fun TripMapNodeTimes(node: TripMapNode, tripStart: java.time.LocalDate) {
+    val departureDay = node.dayOffsets.last()
+    Text(
+        text = "第 ${departureDay + 1} 天 · ${fullDateText(tripStart.plusDays(departureDay.toLong()))} " +
+            "${TripTime.minutesText(node.startMin)} 出发",
+        fontSize = 12.sp,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    if (node.overnightStartAbs != null && node.overnightEndAbs != null) {
+        Text(
+            text = "过夜 ${absDateTimeText(tripStart, node.overnightStartAbs)} 至 " +
+                absDateTimeText(tripStart, node.overnightEndAbs),
+            fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
 
@@ -491,7 +546,9 @@ private fun DayChip(label: String, color: Int?, selected: Boolean, onClick: () -
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = if (selected) Primary else MaterialTheme.colorScheme.surfaceVariant,
-        modifier = Modifier.clickable(onClick = onClick),
+        modifier = Modifier
+            .heightIn(min = 48.dp)
+            .selectable(selected = selected, role = Role.Tab, onClick = onClick),
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -518,8 +575,8 @@ private fun tripDateRangeLine(startDate: String?, endDate: String?): String {
     val s = TripTime.parse(startDate)
     val e = TripTime.parse(endDate)
     return when {
-        s != null && e != null -> "${TripTime.dateText(s)} – ${TripTime.dateText(e)}"
-        s != null -> "${TripTime.dateText(s)} 起 · 未定回程"
+        s != null && e != null -> "${fullDateText(s)} 至 ${fullDateText(e)}"
+        s != null -> "${fullDateText(s)} 起 · 未定回程"
         else -> "未定日期"
     }
 }
@@ -561,6 +618,5 @@ private fun schematicCurvePoints(points: List<LatLng>): List<LatLng> {
     return out
 }
 
-/** 合并点的过夜段起止 →「M/d HH:mm」（2026-11-23 #6 节点卡过夜行）。 */
 private fun absDateTimeText(tripStart: java.time.LocalDate, absMin: Int): String =
-    "${TripTime.dateText(tripStart.plusDays((absMin / 1440).toLong()))} ${TripTime.minutesText(absMin % 1440)}"
+    "${fullDateText(tripStart.plusDays(Math.floorDiv(absMin, 1440).toLong()))} ${TripTime.minutesText(absMin.mod(1440))}"

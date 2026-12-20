@@ -12,6 +12,7 @@ import com.visualzyzy.chuxingdazi.data.repo.TripRepository
 import com.visualzyzy.chuxingdazi.data.repo.TripRepositoryImpl
 import com.visualzyzy.chuxingdazi.data.repo.VersionedTripWrite
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -168,7 +169,9 @@ class TripTimelineCrossDayTest {
             TestDb.schedule("s1", tripId, "p1", "2026-10-01", 540, 600),
             tripRepository.getById(tripId)!!.updatedAt,
         )
-        val vm = timelineViewModel(CancellingTripRepository(tripRepository), placeRepository)
+        val initial = db.scheduleDao().getById("s1")!!
+        val cancelling = CancellingTripRepository(tripRepository)
+        val vm = timelineViewModel(cancelling, placeRepository)
         vm.load(tripId)
         awaitUntil { vm.trip.value != null && vm.schedules.value.isNotEmpty() }
 
@@ -189,6 +192,8 @@ class TripTimelineCrossDayTest {
 
         assertNull("取消不应回调保存完成", done)
         assertTrue("取消不应发出写失败提示：$events", events.isEmpty())
+        assertTrue("写操作都应进入取消拦截，不能绕过到真实仓库", cancelling.writeAttempts.get() >= 4)
+        assertEquals("取消后不应发生真实写入", initial, db.scheduleDao().getById("s1"))
     }
 
     @Test
@@ -209,10 +214,23 @@ class TripTimelineCrossDayTest {
 private class CancellingTripRepository(
     private val delegate: TripRepository,
 ) : TripRepository by delegate {
+    val writeAttempts = AtomicInteger(0)
+
     override suspend fun updateScheduleVersioned(
         schedule: ScheduleEntity,
         expectedUpdatedAt: Long,
-    ): Pair<ScheduleEntity, Long> = throw CancellationException("cancelled")
+    ): Pair<ScheduleEntity, Long> {
+        writeAttempts.incrementAndGet()
+        throw CancellationException("cancelled")
+    }
+
+    override suspend fun shiftScheduleWithinTripVersioned(
+        schedule: ScheduleEntity,
+        expectedUpdatedAt: Long,
+    ): Pair<ScheduleEntity, Long> {
+        writeAttempts.incrementAndGet()
+        throw CancellationException("cancelled")
+    }
 
     override suspend fun updateTripVersioned(
         tripId: String,
@@ -220,5 +238,8 @@ private class CancellingTripRepository(
         newName: String?,
         startDate: String?,
         endDate: String?,
-    ): VersionedTripWrite = throw CancellationException("cancelled")
+    ): VersionedTripWrite {
+        writeAttempts.incrementAndGet()
+        throw CancellationException("cancelled")
+    }
 }

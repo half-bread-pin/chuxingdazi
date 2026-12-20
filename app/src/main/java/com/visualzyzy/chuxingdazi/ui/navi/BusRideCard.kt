@@ -1,6 +1,12 @@
 package com.visualzyzy.chuxingdazi.ui.navi
 
-import androidx.activity.compose.BackHandler
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.window.Dialog
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -105,10 +111,10 @@ fun BusWaitingCard(
             )
             Spacer(modifier = Modifier.width(7.dp))
             Text(
-                text = "${riding.boardName.ifEmpty { "上车站" }} 上车 · 坐 $rideCount 站",
+                text = "${riding.boardName.ifEmpty { "上车站" }} 上车 · 坐 $rideCount 站 · ${riding.alightName} 下车",
                 fontSize = 12.5.sp,
                 color = CARD_FG,
-                maxLines = 1,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
         }
@@ -209,12 +215,12 @@ private fun AlightActionRow(switching: Boolean, onAlight: () -> Unit, onOpenStat
         Box(
             modifier = Modifier
                 .weight(2f)
-                .height(40.dp)
+                .heightIn(min = 48.dp)
                 .background(
                     if (switching) Color(0x1FFFFFFF) else BTN_BG,
                     RoundedCornerShape(11.dp),
                 )
-                .then(if (switching) Modifier else Modifier.clickable(onClick = onAlight)),
+                .clickable(enabled = !switching, role = Role.Button, onClick = onAlight),
             contentAlignment = Alignment.Center,
         ) {
             Text(
@@ -227,9 +233,9 @@ private fun AlightActionRow(switching: Boolean, onAlight: () -> Unit, onOpenStat
         Box(
             modifier = Modifier
                 .weight(1f)
-                .height(40.dp)
+                .heightIn(min = 48.dp)
                 .background(Color(0x2EFFFFFF), RoundedCornerShape(9.dp))
-                .clickable(onClick = onOpenStations),
+                .clickable(role = Role.Button, onClick = onOpenStations),
             contentAlignment = Alignment.Center,
         ) {
             Text(
@@ -394,9 +400,9 @@ private fun ServiceNoticeBlock(notice: ServiceNotice, onReplan: () -> Unit, onDi
 private fun NoticeButton(text: String, modifier: Modifier, onClick: () -> Unit) {
     Box(
         modifier = modifier
-            .height(32.dp)
+            .heightIn(min = 48.dp)
             .background(Color(0x2EFFFFFF), RoundedCornerShape(9.dp))
-            .clickable(onClick = onClick),
+            .clickable(role = Role.Button, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         Text(text = text, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = CARD_FG)
@@ -409,23 +415,16 @@ fun StationListDialog(
     riding: RidingUi,
     onDismiss: () -> Unit,
 ) {
-    BackHandler(enabled = true) { onDismiss() }
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(max = 480.dp)
-            .clickable(onClick = onDismiss),
-    ) {
+    Dialog(onDismissRequest = onDismiss) {
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
+            modifier = Modifier.fillMaxWidth().heightIn(max = 520.dp)
                 .background(CARD_BG, RoundedCornerShape(16.dp))
-                .clickable(
-                    interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
-                    indication = null,
-                ) {}
-                .padding(horizontal = 16.dp, vertical = 14.dp),
+                .semantics { paneTitle = "线路详情" }
+                .padding(horizontal = 16.dp, vertical = 8.dp),
         ) {
+            TextButton(onClick = onDismiss, modifier = Modifier.align(Alignment.End)) {
+                Text("关闭线路详情", color = CARD_FG)
+            }
             Text(
                 text = "${riding.lineTitle} · ${riding.boardName.ifEmpty { "上车站" }} → ${riding.alightName}",
                 fontSize = 14.sp,
@@ -464,7 +463,12 @@ fun StationListDialog(
                                     isAlight -> Color(0xFFF0A624)
                                     else -> CARD_SUB
                                 },
-                                modifier = Modifier.width(20.dp),
+                                modifier = Modifier.width(20.dp).clearAndSetSemantics {
+                                    when {
+                                        isNext -> contentDescription = "下一站"
+                                        passed -> contentDescription = "已过站"
+                                    }
+                                },
                             )
                             Text(
                                 text = name + if (isAlight) " ↓下车" else "",
@@ -691,24 +695,17 @@ fun TripSegmentsDialog(
     currentIndex: Int,
     onDismiss: () -> Unit,
 ) {
-    BackHandler(enabled = true) { onDismiss() }
     val rows = remember(steps, currentIndex) { buildTripSegmentRows(steps, currentIndex) }
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(max = 480.dp)
-            .clickable(onClick = onDismiss),
-    ) {
+    Dialog(onDismissRequest = onDismiss) {
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
+            modifier = Modifier.fillMaxWidth().heightIn(max = 520.dp)
                 .background(CARD_BG, RoundedCornerShape(16.dp))
-                .clickable(
-                    interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
-                    indication = null,
-                ) {}
-                .padding(horizontal = 16.dp, vertical = 14.dp),
+                .semantics { paneTitle = "行程分段" }
+                .padding(horizontal = 16.dp, vertical = 8.dp),
         ) {
+            TextButton(onClick = onDismiss, modifier = Modifier.align(Alignment.End)) {
+                Text("关闭行程分段", color = CARD_FG)
+            }
             val doneCount = rows.count { it.status == TripSegmentStatus.DONE }
             val remainingCount = rows.count { it.status == TripSegmentStatus.TODO }
             Text(
@@ -739,7 +736,13 @@ fun TripSegmentsDialog(
                                 TripSegmentStatus.DONE -> Color(0xFF6B7482)
                                 TripSegmentStatus.TODO -> CARD_SUB
                             },
-                            modifier = Modifier.width(20.dp),
+                            modifier = Modifier.width(20.dp).clearAndSetSemantics {
+                                contentDescription = when (row.status) {
+                                    TripSegmentStatus.CURRENT -> "当前段"
+                                    TripSegmentStatus.DONE -> "已走完"
+                                    TripSegmentStatus.TODO -> "未开始"
+                                }
+                            },
                         )
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
@@ -877,8 +880,8 @@ fun EarlyAlightConfirmDialog(
                 color = ACCENT,
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier
-                    .clickable(onClick = onConfirm)
-                    .padding(8.dp),
+                    .clickable(role = Role.Button, onClick = onConfirm)
+                    .padding(horizontal = 12.dp, vertical = 15.dp),
             )
         },
         dismissButton = {
@@ -886,8 +889,8 @@ fun EarlyAlightConfirmDialog(
                 text = "继续追踪",
                 color = Color(0xFF8A93A3),
                 modifier = Modifier
-                    .clickable(onClick = onCancel)
-                    .padding(8.dp),
+                    .clickable(role = Role.Button, onClick = onCancel)
+                    .padding(horizontal = 12.dp, vertical = 15.dp),
             )
         },
     )
@@ -1222,9 +1225,9 @@ private fun CardButton(
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(38.dp)
+            .heightIn(min = 48.dp)
             .background(bg, shape)
-            .clickable(onClick = onClick),
+            .clickable(role = Role.Button, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         Text(

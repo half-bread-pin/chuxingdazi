@@ -11,6 +11,8 @@ import com.visualzyzy.chuxingdazi.data.repo.VersionConflictException
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -23,14 +25,10 @@ import kotlinx.coroutines.launch
 /** 物资清单筛选（只影响可见列表，数量恒为全量统计）。 */
 enum class PackingFilter { ALL, PENDING, DONE }
 
-/**
- * S32 物资清单（路由 travel_supplies_list?tripId={tripId}）。
- * 唯一事实源 = Room Flow（按 tripId 隔离）；入口计数、筛选数量、进度全部由它派生。
- * 删除撤销只保留最近一次，token 递增防旧计时器误清新撤销。
- */
+/** 物资数量和准备进度以当前行程的数据库记录为准。 */
 @HiltViewModel
 class PackingListViewModel @Inject constructor(
-    savedStateHandle: SavedStateHandle,
+    private val savedStateHandle: SavedStateHandle,
     private val packingRepository: PackingRepository,
     private val tripRepository: TripRepository,
 ) : ViewModel() {
@@ -39,28 +37,37 @@ class PackingListViewModel @Inject constructor(
 
     val trip = MutableStateFlow<TripEntity?>(null)
 
-    val items: StateFlow<List<PackingItemEntity>> =
+    val items: StateFlow<List<PackingItemEntity>?> =
         if (tripId.isBlank()) {
-            MutableStateFlow(emptyList<PackingItemEntity>()).asStateFlow()
+            MutableStateFlow<List<PackingItemEntity>?>(emptyList()).asStateFlow()
         } else {
             packingRepository.observeItems(tripId)
-                .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+                .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
         }
 
-    data class PendingUndo(val item: PackingItemEntity, val token: Int)
+    val input = savedStateHandle.getStateFlow("packingInput", "")
+    private val _adding = MutableStateFlow(false)
+    val adding = _adding.asStateFlow()
+    private val _pendingItemIds = MutableStateFlow<Set<String>>(emptySet())
+    val pendingItemIds = _pendingItemIds.asStateFlow()
+
+    data class PendingUndo(val item: PackingItemEntity, val token: Int, val timeoutMillis: Long)
 
     private val _undo = MutableStateFlow<PendingUndo?>(null)
     val undo: StateFlow<PendingUndo?> = _undo.asStateFlow()
 
     private var undoToken = 0
+    private var undoTimer: Job? = null
 
     /** 一次性提示（写库失败）。 */
     private val _events = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val events = _events.asSharedFlow()
 
-    /** 新增成功后的行 id：屏层据此滚到新项。 */
-    private val _addedIds = MutableSharedFlow<String>(extraBufferCapacity = 4)
-    val addedIds = _addedIds.asSharedFlow()
+    private val _feedback = MutableStateFlow<String?>(null)
+    val feedback = _feedback.asStateFlow()
+
+    private val _addedId = MutableStateFlow<String?>(null)
+    val addedId = _addedId.asStateFlow()
 
     init {
         if (tripId.isNotBlank()) {
@@ -68,83 +75,119 @@ class PackingListViewModel @Inject constructor(
         }
     }
 
-    fun addItem(rawName: String) {
+    fun updateInput(value: String) {
+        if (!_adding.value) savedStateHandle["packingInput"] = value
+    }
+
+    fun addItem(rawName: String = input.value) {
         if (tripId.isBlank()) {
-            // 不要静默丢弃输入：屏层通常已拦截，这里兜底提示
-            _events.tryEmit("行程信息缺失")
+            showError("行程信息缺失")
             return
         }
-        if (rawName.isBlank()) return
-        // 连续添加：先作废当前撤销条，再发起写库
-        _undo.value = null
+        if (rawName.isBlank() || !_adding.compareAndSet(expect = false, update = true)) return
+        _feedback.value = null
         viewModelScope.launch {
             try {
                 val item = packingRepository.addItem(tripId, rawName)
-                if (item != null) _addedIds.tryEmit(item.id)
+                if (item == null) {
+                    showError("添加失败，请检查物资名称")
+                    return@launch
+                }
+                savedStateHandle["packingInput"] = ""
+                _addedId.value = item.id
+                _feedback.value = "已添加“${item.name}”"
             } catch (cancel: CancellationException) {
                 throw cancel
-            } catch (e: Exception) {
-                _events.tryEmit("添加失败：${e.message ?: "未知错误"}")
+            } catch (_: Exception) {
+                showError("添加失败，输入已保留，请重试")
+            } finally {
+                _adding.value = false
             }
         }
     }
 
-    fun setDone(item: PackingItemEntity, done: Boolean) {
-        clearUndo()
-        viewModelScope.launch {
-            try {
-                // 逐条读当前版本后立即写入：连续快速勾选多条时每条各用自己的版本，
-                // 不会因为别的条目推进了版本而互相冲突；同一条目被抢先改过则报冲突、不覆盖。
-                val current = packingRepository.getById(item.id) ?: return@launch
-                packingRepository.setDoneVersioned(item.id, current.updatedAt, done)
-            } catch (cancel: CancellationException) {
-                throw cancel
-            } catch (e: Exception) {
-                _events.tryEmit(
-                    if (e is VersionConflictException) {
-                        "物资刚被其他操作修改，这次勾选没有保存，请重试"
-                    } else {
-                        "操作失败：${e.message ?: "未知错误"}"
-                    },
-                )
-            }
+    fun consumeAddedId(id: String) {
+        _addedId.compareAndSet(id, null)
+    }
+
+    fun setDone(item: PackingItemEntity, done: Boolean, onCommitted: () -> Unit = {}) {
+        if (item.isDone == done) return
+        writeItem(item, if (done) "确认" else "取消确认") {
+            packingRepository.setDoneVersioned(item.id, item.updatedAt, done)
+            onCommitted()
+            _feedback.value = if (done) "已确认“${item.name}”" else "已取消确认“${item.name}”"
         }
     }
 
-    fun deleteItem(item: PackingItemEntity) {
-        // token 在点击时同步分配：快速连删两项时，只有最后点击的那次删除能写入撤销条，
-        // 避免写库完成顺序与点击顺序相反导致撤销对象错位。
-        val token = ++undoToken
-        viewModelScope.launch {
-            try {
-                packingRepository.deleteItem(item.id)
-                if (token == undoToken) _undo.value = PendingUndo(item, token)
-            } catch (cancel: CancellationException) {
-                throw cancel
-            } catch (e: Exception) {
-                _events.tryEmit("删除失败：${e.message ?: "未知错误"}")
-            }
+    fun deleteItem(item: PackingItemEntity, timeoutMillis: Long = 10_000) {
+        writeItem(item, "删除") {
+            val deleted = packingRepository.packingItemDeleteVersioned(tripId, item.id, item.updatedAt)
+            val token = ++undoToken
+            undoTimer?.cancel()
+            val pending = PendingUndo(deleted, token, timeoutMillis)
+            _undo.value = pending
+            startUndoTimer(pending)
         }
     }
 
-    fun undoDelete() {
+    fun undoDelete(token: Int? = null) {
         val pending = _undo.value ?: return
-        _undo.value = null
-        viewModelScope.launch {
+        if (token != null && token != pending.token) return
+        if (pending.item.id in _pendingItemIds.value) return
+        undoTimer?.cancel()
+        writeItem(pending.item, "撤销") {
             try {
                 packingRepository.restoreItem(pending.item)
+                clearUndo(pending.token)
+                _feedback.value = "已恢复“${pending.item.name}”"
             } catch (cancel: CancellationException) {
                 throw cancel
-            } catch (e: Exception) {
-                _events.tryEmit("撤销失败：${e.message ?: "未知错误"}")
+            } catch (conflict: VersionConflictException) {
+                clearUndo(pending.token)
+                showError("“${pending.item.name}”已恢复并有新修改，已保留当前内容")
+            } catch (failure: Exception) {
+                if (_undo.value?.token == pending.token) startUndoTimer(pending)
+                throw failure
             }
         }
     }
 
-    /** 关闭撤销条；带 token 时只在仍是同一次删除时关闭（旧计时器不误清新撤销）。 */
-    fun clearUndo(token: Int? = null) {
+    private fun startUndoTimer(pending: PendingUndo) {
+        undoTimer = viewModelScope.launch {
+            delay(pending.timeoutMillis)
+            clearUndo(pending.token)
+        }
+    }
+
+    private fun clearUndo(token: Int) {
         val current = _undo.value ?: return
-        if (token != null && current.token != token) return
+        if (current.token != token) return
         _undo.value = null
+        undoTimer?.cancel()
+        undoTimer = null
+    }
+
+    private fun writeItem(item: PackingItemEntity, operation: String, write: suspend () -> Unit) {
+        if (item.tripId != tripId || item.id in _pendingItemIds.value) return
+        _pendingItemIds.value += item.id
+        _feedback.value = null
+        viewModelScope.launch {
+            try {
+                write()
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: VersionConflictException) {
+                showError("“${item.name}”刚被其他操作修改，这次${operation}未保存，请核对后重试")
+            } catch (_: Exception) {
+                showError("“${item.name}”${operation}失败，请核对后重试")
+            } finally {
+                _pendingItemIds.value -= item.id
+            }
+        }
+    }
+
+    private fun showError(message: String) {
+        _feedback.value = message
+        _events.tryEmit(message)
     }
 }

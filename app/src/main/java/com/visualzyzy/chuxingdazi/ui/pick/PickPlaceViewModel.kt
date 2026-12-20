@@ -47,6 +47,8 @@ class PickPlaceViewModel @Inject constructor(
     /** 调整坐标提交中：屏层禁用重复提交并显示保存中。 */
     private val _adjustSaving = MutableStateFlow(false)
     val adjustSaving: StateFlow<Boolean> = _adjustSaving.asStateFlow()
+    private val _newSaving = MutableStateFlow(false)
+    val newSaving: StateFlow<Boolean> = _newSaving.asStateFlow()
 
     /** 调整坐标已保存：由当前屏层消费并走 onSaved，跨配置重建后仍能接续完成回调。 */
     private val _adjustSaved = MutableStateFlow(false)
@@ -129,6 +131,7 @@ class PickPlaceViewModel @Inject constructor(
         onSaved: (PlaceEntity) -> Unit,
         onDuplicate: () -> Unit,
     ) {
+        if (!_newSaving.compareAndSet(false, true)) return
         viewModelScope.launch {
             val now = System.currentTimeMillis()
             val place = PlaceEntity(
@@ -153,13 +156,27 @@ class PickPlaceViewModel @Inject constructor(
             )
             try {
                 placeRepository.add(place)
-                regionHealer.markDirty() // 第八轮：有新点位 → healthy 标志置 false
-                regionHealer.kick() // 手头没拿到 region 时后台补齐（有也不碍事，查询会落空）
+                viewModelScope.launch {
+                    try {
+                        regionHealer.markDirty()
+                        regionHealer.kick()
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        // 地区补全独立于点位保存。
+                    }
+                }
                 onSaved(place)
             } catch (e: com.visualzyzy.chuxingdazi.data.repo.DuplicatePlaceException) {
                 onDuplicate()
             } catch (e: CategoryTemplateException) {
                 _writeEvents.tryEmit(e.message ?: "模板字段与点位自定义字段冲突，请更换分类")
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _writeEvents.tryEmit("未能保存点位，请重试")
+            } finally {
+                _newSaving.value = false
             }
         }
     }

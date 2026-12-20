@@ -6,6 +6,7 @@ import com.visualzyzy.chuxingdazi.data.db.entity.TripEntity
 import com.visualzyzy.chuxingdazi.data.repo.PlaceRepository
 import com.visualzyzy.chuxingdazi.data.repo.TripRepository
 import com.visualzyzy.chuxingdazi.ui.common.RenameResult
+import com.visualzyzy.chuxingdazi.ui.common.fullDateText
 import com.visualzyzy.chuxingdazi.ui.common.renameFromBaseline
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
@@ -42,19 +43,19 @@ class TripListViewModel @Inject constructor(
         return !today.isBefore(s) && !today.isAfter(e)
     }
 
-    /** S23 列表排序：进行中 → 未来（start 升序）→ 未定日期 → 已结束（end 降序）。 */
     fun dateRangeText(trip: TripEntity): String {
         val s = TripTime.parse(trip.startDate)
         val e = TripTime.parse(trip.endDate)
         return when {
             s == null -> "未定日期"
-            e == null -> "${TripTime.dateText(s)} 起"
-            else -> "${TripTime.dateText(s)} – ${TripTime.dateText(e)} · ${
+            e == null -> "${fullDateText(s)}起，结束日期未定"
+            else -> "${fullDateText(s)}至${fullDateText(e)} · ${
                 java.time.temporal.ChronoUnit.DAYS.between(s, e).toInt() + 1
             } 天"
         }
     }
 
+    /** 进行中优先，其次是未来、未定日期、已结束的行程。 */
     fun sortTrips(trips: List<TripEntity>, today: LocalDate): List<TripEntity> = trips.sortedWith(
         compareBy(
             { trip ->

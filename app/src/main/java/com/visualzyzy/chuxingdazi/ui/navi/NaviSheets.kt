@@ -5,7 +5,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
-import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -42,11 +41,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.tencent.tencentmap.mapsdk.maps.model.LatLng
 import com.visualzyzy.chuxingdazi.data.tencent.TravelMode
 import com.visualzyzy.chuxingdazi.ui.route.RouteViewModel
@@ -55,24 +60,7 @@ import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.sqrt
 
-/** S16 导航方式（§6 S16）：每次重新弹，不记忆选择；无途经点限制说明见 viaCount。
- *  P68（2026-11-04）第四轮：改为底部对齐的真浮层（全屏 scrim + 底部圆角面板），
- *  面板内容 statusBarsPadding + 可滚动——三键/手势导航下都不再占用顶部状态栏区域（777.jpg 问题）。
- *  第二十三轮（2026-11-14）：应用内导航仅对「驾车」开放——导航 SDK 的车辆类型只有
- *  CAR/MOTOR/TRUCK（onsdk 9.0.0 IBNRoutePlanManager$Vehicle），公交/步行/骑行此前会被
- *  静默按驾车路线导航。travelMode 由 RouteScreen 传入。
- *  第二十八轮（2026-11-15）：外部跳转出行方式跟随所选；驾车跳百度/腾讯带途经点
- *  （上限 15），行副标题随方式/途经点如实说明；确认框只在真丢途经点的组合弹。
- *  2026-11-20：应用内导航按 navix 7.10.0 原生能力放开到**驾车/步行/骑行**（NavigatorWalk/
- *  NavigatorRide，官方文档 AndroidNavigationX 步行/骑行专页）；公交无导航器仍禁用。
- *  步行/骑行的算路只有起终点（官方无途经点参数）→ 有途经点时该行禁用并说明。
- *  2026-11-21 方案 A 落地（#20 收口）：步行/骑行 native 崩溃根因（引擎地图登记表空表）
- *  随「全 App 改用导航包内置地图库」消除，入口按上述口径恢复可用。
- *  2026-11-26 α 方案落地：11-20「步行/骑行的算路只有起终点 → 有途经点时该行禁用」
- *  历史口径作废（11-25 真机试验推翻，wayPoints 全模式透传，见
- *  docs/步行骑行途经点导航试验报告-20261125.md）；应用内导航三方式均可带途经点
- *  （App 上限 15 个，引擎实测 16、17 起 err=2999 整单拒算）。
- */
+/** 等待用户选择导航方式，取消可直接回到已规划路线。 */
 @Composable
 fun NaviMethodSheet(
     distanceText: String,
@@ -84,135 +72,122 @@ fun NaviMethodSheet(
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
-    // 2026-11-21 方案 A 落地（#20 收口）：全 App 改用导航包内置地图库（官方形态）→
-    // 导航 SDK 自建地图 → 引擎「地图登记表」填充 → 步行/骑行 native 0x58 崩溃根因
-    // 链消除（真机 T2/T2b 验证：引导面板/路线彩线/驾车回归全过，见
-    // docs/导航SDK自建地图-MapView共存备选方案.md §九）。应用内导航恢复
-    // **驾车/步行/骑行**。2026-11-26 α 方案落地：步行/骑行算路带途经点（11-25
-    // 真机定案），本行不再因途经点置灰。2026-11-26 S31 应用内公交导航落地：
-    // 公交行解除置灰（组合式实现=步行引擎真引导+乘车段编排，官方无 NavigatorBus
-    // 也不需要）；S16 只在方案已算出的 PLANNED 态可达，与 S10 状态天然联动。
-    val inAppEnabled = true
-    // 面板是应用内全屏浮层（不是 Dialog 窗口），系统 BACK 不会自动触发 onDismissRequest；
-    // 不在这里接管就会穿透到路由层，直接退出路线规划页。面板可见期间 BACK 只收起面板。
-    BackHandler(enabled = true) { onDismiss() }
-    androidx.compose.foundation.layout.Box(modifier = Modifier.fillMaxSize()) {
-        // 全屏 scrim（点击空白处收起）
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color(0x59000000))
-                .clickable(onClick = onDismiss),
-        )
-        // 底部对齐面板：限高 80% 屏高（顶边始终在状态栏之下），超高可滚动
-        Surface(
-            shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
-            color = Material3SurfaceColor(),
-            shadowElevation = 8.dp,
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth(),
-        ) {
-            val maxH = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp * 0.8f
-            Column(
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+    ) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            // 全屏 scrim（点击空白处收起）
+            Box(
                 modifier = Modifier
-                    .heightIn(max = maxH.dp)
-                    .verticalScroll(rememberScrollState())
-                    .padding(16.dp),
+                    .fillMaxSize()
+                    .clickable(onClick = onDismiss)
+                    .clearAndSetSemantics { },
+            )
+            // 底部对齐面板：限高 80% 屏高（顶边始终在状态栏之下），超高可滚动
+            Surface(
+                shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+                color = Material3SurfaceColor(),
+                shadowElevation = 8.dp,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth(),
             ) {
-                Text(text = "怎么走？", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = "全程 $distanceText · 途经 $viaCount 个点",
-                    fontSize = 11.sp,
-                    color = Color(0xFF8A93A3),
-                )
-                Spacer(modifier = Modifier.height(12.dp))
-                MethodRow(
-                    title = "应用内导航",
-                    subtitle = when {
-                        // 2026-11-26 S31：公交行启用（步行引擎真引导+乘车提示卡）
-                        travelMode == TravelMode.TRANSIT ->
-                            "腾讯公交数据 · 步行引导 · 乘车提示"
-                        viaCount > 0 ->
-                            // 2026-11-26 α 方案：步行/骑行算路带途经点（App 上限 15）
-                            "腾讯导航 SDK · 途经点会带走（最多15个）"
-                        else -> "腾讯导航 SDK · 语音播报 · 路口放大图"
-                    },
-                    tint = androidx.compose.material3.MaterialTheme.colorScheme.primary,
-                    enabled = inAppEnabled,
-                ) {
-                    onDismiss()
-                    onStartInApp()
-                }
-                MethodRow(
-                    title = "百度地图 App",
-                    // 第二十八轮：驾车带途经点（上限 15），非驾车不带
-                    subtitle = when {
-                        viaCount == 0 -> installedText(context, ExternalApp.BAIDU)
-                        travelMode == TravelMode.DRIVING -> "途经点会带走（最多15个）"
-                        else -> "途经点不带走"
-                    },
-                    tint = Color(0xFF3385FF),
-                    enabled = isInstalled(context, ExternalApp.BAIDU),
-                ) {
-                    onDismiss()
-                    onJump(ExternalApp.BAIDU)
-                }
-                MethodRow(
-                    title = "高德地图 App",
-                    subtitle = if (viaCount > 0) "途经点不带走" else installedText(context, ExternalApp.AMAP),
-                    tint = Color(0xFF00B578),
-                    enabled = isInstalled(context, ExternalApp.AMAP),
-                ) {
-                    onDismiss()
-                    onJump(ExternalApp.AMAP)
-                }
-                MethodRow(
-                    title = "腾讯地图 App",
-                    // 第二十八轮：驾车带途经点（上限 15），非驾车不带
-                    subtitle = when {
-                        viaCount == 0 -> installedText(context, ExternalApp.TENCENT)
-                        travelMode == TravelMode.DRIVING -> "途经点会带走（最多15个）"
-                        else -> "途经点不带走"
-                    },
-                    tint = Color(0xFF1485EE),
-                    enabled = isInstalled(context, ExternalApp.TENCENT),
-                ) {
-                    onDismiss()
-                    onJump(ExternalApp.TENCENT)
-                }
-                MethodRow(
-                    title = "复制路线信息",
-                    subtitle = "把起终点和途经点整理成文字",
-                    tint = Color(0xFF5B8DEF),
-                    enabled = true,
-                ) {
-                    onDismiss()
-                    onCopy()
-                }
-                Spacer(modifier = Modifier.height(6.dp))
-                // 底部按钮只是收起面板＝次要操作，样式跟随 S10「预览」次按钮
-                // （surfaceVariant 底 + Medium 字重），不做主色实心，免得抢走方式行的注意力。
-                Box(
+                val maxH = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp * 0.8f
+                Column(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .height(44.dp)
-                        .background(
-                            androidx.compose.material3.MaterialTheme.colorScheme.surfaceVariant,
-                            RoundedCornerShape(13.dp),
-                        )
-                        .clickable(onClick = onDismiss),
-                    contentAlignment = Alignment.Center,
+                        .heightIn(max = maxH.dp)
+                        .verticalScroll(rememberScrollState())
+                        .padding(16.dp),
                 ) {
                     Text(
-                        text = "取消",
-                        color = androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Medium,
+                        text = "怎么走？",
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.semantics { heading() },
                     )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "等待选择导航方式 · ${travelModeName(travelMode)} · 全程 $distanceText · 途经 $viaCount 个点",
+                        fontSize = 11.sp,
+                        color = androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    MethodRow(
+                        title = "应用内导航",
+                        subtitle = when {
+                            travelMode == TravelMode.TRANSIT -> "腾讯公交数据 · 步行引导 · 乘车提示"
+                            viaCount > 0 -> "保留途经点，导航时会重新算路，可能与预览不同"
+                            else -> "导航时会重新算路，可能与预览不同"
+                        },
+                        tint = androidx.compose.material3.MaterialTheme.colorScheme.primary,
+                        enabled = true,
+                        onClick = onStartInApp,
+                    )
+                    MethodRow(
+                        title = "百度地图 App",
+                        // 驾车带途经点（上限 15），非驾车不带
+                        subtitle = when {
+                            viaCount == 0 -> installedText(context, ExternalApp.BAIDU)
+                            travelMode == TravelMode.DRIVING -> "途经点会带走（最多15个）"
+                            else -> "途经点不带走"
+                        },
+                        tint = Color(0xFF3385FF),
+                        enabled = isInstalled(context, ExternalApp.BAIDU),
+                    ) {
+                        onJump(ExternalApp.BAIDU)
+                    }
+                    MethodRow(
+                        title = "高德地图 App",
+                        subtitle = if (viaCount > 0) "途经点不带走" else installedText(context, ExternalApp.AMAP),
+                        tint = Color(0xFF00B578),
+                        enabled = isInstalled(context, ExternalApp.AMAP),
+                    ) {
+                        onJump(ExternalApp.AMAP)
+                    }
+                    MethodRow(
+                        title = "腾讯地图 App",
+                        // 驾车带途经点（上限 15），非驾车不带
+                        subtitle = when {
+                            viaCount == 0 -> installedText(context, ExternalApp.TENCENT)
+                            travelMode == TravelMode.DRIVING -> "途经点会带走（最多15个）"
+                            else -> "途经点不带走"
+                        },
+                        tint = Color(0xFF1485EE),
+                        enabled = isInstalled(context, ExternalApp.TENCENT),
+                    ) {
+                        onJump(ExternalApp.TENCENT)
+                    }
+                    MethodRow(
+                        title = "复制路线信息",
+                        subtitle = "把起终点和途经点整理成文字",
+                        tint = Color(0xFF5B8DEF),
+                        enabled = true,
+                        onClick = onCopy,
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    // 底部按钮只是收起面板＝次要操作，样式跟随 S10「预览」次按钮
+                    // （surfaceVariant 底 + Medium 字重），不做主色实心，免得抢走方式行的注意力。
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(44.dp)
+                            .background(
+                                androidx.compose.material3.MaterialTheme.colorScheme.surfaceVariant,
+                                RoundedCornerShape(13.dp),
+                            )
+                            .clickable(role = Role.Button, onClick = onDismiss),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "取消",
+                            color = androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                    Spacer(modifier = Modifier.navigationBarsPadding())
                 }
-                Spacer(modifier = Modifier.navigationBarsPadding())
             }
         }
     }
@@ -520,7 +495,7 @@ private fun MethodRow(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(enabled = enabled, onClick = onClick)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .padding(vertical = 9.dp),
     ) {
         Box(

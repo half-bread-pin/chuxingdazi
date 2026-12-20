@@ -25,6 +25,8 @@ import com.visualzyzy.chuxingdazi.ui.markers.MarkerManageViewModel
 import com.visualzyzy.chuxingdazi.ui.packing.PackingListViewModel
 import com.visualzyzy.chuxingdazi.ui.pick.PickPlaceViewModel
 import com.visualzyzy.chuxingdazi.ui.place.EditPlaceViewModel
+import com.visualzyzy.chuxingdazi.ui.place.PlaceListChange
+import com.visualzyzy.chuxingdazi.ui.place.PlaceSaveState
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -40,6 +42,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
@@ -440,6 +443,65 @@ class UiVersionedWriteMigrationTest {
     }
 
     @Test
+    fun `S08 清单部分失败后重查且只补缺少的关系`() = runBlocking {
+        db.placeDao().insert(TestDb.place("p1", "测试地点"))
+        val completed = lists.create("已完成清单", null)
+        val missing = lists.create("待补清单", null)
+        val completedBeforeError = lists.create("已写入但返回失败清单", null)
+        val calls = CopyOnWriteArrayList<String>()
+        val flakyLists = object : ListRepository by lists {
+            override suspend fun addPlace(placeId: String, listId: String) {
+                calls += listId
+                if (listId == missing.id && calls.count { it == listId } == 1) {
+                    error("写入前失败")
+                }
+                lists.addPlace(placeId, listId)
+                if (listId == completedBeforeError.id) error("写入后失败")
+            }
+        }
+        val vm = EditPlaceViewModel(
+            SavedStateHandle(mapOf("placeId" to "p1")),
+            places,
+            CategoryRepositoryImpl(db, db.categoryDao(), db.placeDao()),
+            flakyLists,
+        )
+        vm.onFormLoaded(db.placeDao().getById("p1")!!)
+        val saveFinished = CompletableDeferred<Unit>()
+        val selected = setOf(completed.id, missing.id, completedBeforeError.id)
+        val save = {
+            vm.save(
+                name = "测试地点新名",
+                categoryId = "other",
+                note = "测试备注",
+                fieldValuesJson = "{}",
+                iconKey = null,
+                visited = true,
+                selectedListIds = selected,
+                originalListIds = emptySet(),
+                onSaved = { saveFinished.complete(Unit) },
+            )
+        }
+        save()
+        save()
+        awaitUntil { vm.saveState.value is PlaceSaveState.ListsPending }
+
+        val pending = vm.saveState.value as PlaceSaveState.ListsPending
+        assertEquals(listOf(PlaceListChange(completed.id, add = true)), pending.completed)
+        assertEquals(listOf(missing.id, completedBeforeError.id), pending.remaining.map { it.listId })
+        assertEquals(listOf(completed.id, missing.id, completedBeforeError.id), calls.toList())
+        assertFalse(saveFinished.isCompleted)
+        val savedVersion = db.placeDao().getById("p1")!!.updatedAt
+
+        vm.retryLists { saveFinished.complete(Unit) }
+        vm.retryLists { saveFinished.complete(Unit) }
+        withTimeout(5_000) { saveFinished.await() }
+
+        assertEquals(savedVersion, db.placeDao().getById("p1")!!.updatedAt)
+        assertEquals(selected, places.listsOfPlace("p1").map { it.id }.toSet())
+        assertEquals(listOf(completed.id, missing.id, completedBeforeError.id, missing.id), calls.toList())
+    }
+
+    @Test
     fun `S07 到访切换经 updateVersioned 推进版本并记录到访时间`() = runBlocking {
         db.placeDao().insert(TestDb.place("p1", "西湖"))
         val before = db.placeDao().getById("p1")!!.updatedAt
@@ -625,7 +687,6 @@ class UiVersionedWriteMigrationTest {
         val item = packing.addItem("t1", "雨伞")!!
         val tripRepo = TripRepositoryImpl(db, db.tripDao(), db.tripPlaceDao(), db.scheduleDao(), db.placeDao())
         val events = CopyOnWriteArrayList<String>()
-        val added = CopyOnWriteArrayList<String>()
         val vm = PackingListViewModel(
             SavedStateHandle(mapOf("tripId" to "t1")),
             CancellingWritePackingRepository(packing, item),
@@ -634,17 +695,13 @@ class UiVersionedWriteMigrationTest {
         val job = CoroutineScope(Dispatchers.Unconfined).launch {
             vm.events.collect { events += it }
         }
-        val addedJob = CoroutineScope(Dispatchers.Unconfined).launch {
-            vm.addedIds.collect { added += it }
-        }
         vm.addItem("充电器")
         vm.setDone(item, true)
         vm.deleteItem(item)
         job.cancel()
-        addedJob.cancel()
 
         assertTrue("取消异常不得被当作业务失败提示：$events", events.isEmpty())
-        assertTrue("取消后不应发出新增成功事件：$added", added.isEmpty())
+        assertNull("取消后不应记录新增成功", vm.addedId.value)
         assertTrue("取消后不应发布删除撤销条", vm.undo.value == null)
         val untouched = packing.getById(item.id)!!
         assertEquals("雨伞", untouched.name)
@@ -720,9 +777,11 @@ private class CancellingWritePackingRepository(
         done: Boolean,
     ): PackingItemEntity = throw CancellationException("cancelled")
 
-    override suspend fun deleteItem(id: String) {
-        throw CancellationException("cancelled")
-    }
+    override suspend fun packingItemDeleteVersioned(
+        tripId: String,
+        itemId: String,
+        expectedUpdatedAt: Long,
+    ): PackingItemEntity = throw CancellationException("cancelled")
 }
 
 private class CancellingRestorePackingRepository(

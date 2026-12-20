@@ -6,6 +6,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -44,6 +45,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -56,13 +58,20 @@ import kotlin.math.pow
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.hilt.navigation.compose.hiltViewModel
 import com.tencent.tencentmap.mapsdk.maps.model.LatLng
 import com.visualzyzy.chuxingdazi.data.tencent.TencentSdk
@@ -70,7 +79,12 @@ import com.visualzyzy.chuxingdazi.data.tencent.MapController
 import com.visualzyzy.chuxingdazi.data.db.entity.ListEntity
 import com.visualzyzy.chuxingdazi.data.db.entity.PlaceEntity
 import com.visualzyzy.chuxingdazi.data.prefs.Prefs
+import com.visualzyzy.chuxingdazi.ui.filter.FilterMapInputShield
 import com.visualzyzy.chuxingdazi.ui.filter.FilterPanel
+import com.visualzyzy.chuxingdazi.ui.filter.FilterPanelSnap
+import com.visualzyzy.chuxingdazi.ui.filter.ListFilterFeedback
+import com.visualzyzy.chuxingdazi.ui.filter.ListFilterMembership
+import com.visualzyzy.chuxingdazi.ui.filter.rememberListFilterMembership
 import com.visualzyzy.chuxingdazi.ui.place.PlaceDetailCard
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.delay
@@ -133,13 +147,6 @@ fun MapScreen(
     val categories by viewModel.categories.collectAsState()
     val categoriesById = remember(categories) { categories.associateBy { it.id } }
 
-    // 到访切换被版本守卫拒绝（点位刚被其它操作改过）时提示，不静默失败
-    LaunchedEffect(Unit) {
-        viewModel.writeEvents.collect { msg ->
-            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-        }
-    }
-
     val ak by Prefs.sdkKey(context).collectAsState(initial = null)
     // 第三十一轮：DataStore 异步读取完成前 ak 首帧为 null——若据此显示「地图不可用」空态，
     // 冷启动会先闪一屏错误页再恢复（用户实测）。等首个真实值落地（akChecked）后才允许空态出现；
@@ -170,6 +177,18 @@ fun MapScreen(
     var spreadIds by remember { mutableStateOf<List<String>?>(null) }
     var spreadTick by remember { mutableStateOf(0) } // 相机停稳/打开散开时重算屏幕位置
     val selectedPlace = places.firstOrNull { it.id == selectedPlaceId }
+    var visitedWriteMessage by remember(selectedPlaceId) { mutableStateOf<String?>(null) }
+    var visitedWrites by remember { mutableStateOf(emptySet<String>()) }
+    val onVisitedWriteFailure by rememberUpdatedState<(VisitedWriteFailure) -> Unit> { failure ->
+        if (failure.placeId == selectedPlaceId && failure.placeId == selectedPlace?.id) {
+            visitedWriteMessage = failure.message
+        } else {
+            Toast.makeText(context, "${failure.placeName}：${failure.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+    LaunchedEffect(viewModel) {
+        viewModel.writeEvents.collect { onVisitedWriteFailure(it) }
+    }
     var cardHeightPx by remember { mutableIntStateOf(0) }
     var showEmptyHint by remember { mutableStateOf(false) }
 
@@ -190,21 +209,12 @@ fun MapScreen(
     var showFilter by remember { mutableStateOf(false) }
     var filterPanelHeightPx by remember { mutableIntStateOf(0) }
     var containerHeightPx by remember { mutableIntStateOf(0) }
+    val filterCoversMap = showFilter && containerHeightPx > 0 &&
+        filterPanelHeightPx >= containerHeightPx * FilterPanelSnap.FULL_THRESHOLD
 
-    // 第十三轮（2026-11-12）：S04「按清单筛选」——开启且选中清单时，加载**所选清单点位
-    // id 的并集**（2026-11-24 多选；null = 该维度不参与筛选）；visiblePlaces 的过滤链：
-    // 所有点位→分类→地区→清单
-    val filterListPlaceIds by androidx.compose.runtime.produceState<Set<String>?>(
-        initialValue = null,
-        filterState.listFilterEnabled,
-        filterState.listIds,
-    ) {
-        value = if (filterState.listFilterEnabled && filterState.listIds.isNotEmpty()) {
-            runCatching { viewModel.placeIdsInLists(filterState.listIds) }.getOrNull() ?: emptySet()
-        } else {
-            null
-        }
-    }
+    val (listMembership, retryListMembership) =
+        rememberListFilterMembership(filterState, viewModel::observeListMembership)
+    val filterListPlaceIds = (listMembership as? ListFilterMembership.Ready)?.placeIds
     val visiblePlaces = remember(places, filterState, filterListPlaceIds) {
         places.filter { p ->
             p.categoryId !in filterState.hiddenCategoryIds &&
@@ -291,17 +301,19 @@ fun MapScreen(
     // 回调接线（SideEffect 保证拿到最新组合态）
     SideEffect {
         controller.onStackTap = { ids ->
-            // 第十六轮：叠点 → 散开（真位置小圆点已由 controller.setSpreadGroup 渲染）
-            spreadIds = ids
-            spreadTick++
-            controller.setSpreadGroup(ids)
+            if (!showFilter) {
+                spreadIds = ids
+                spreadTick++
+                controller.setSpreadGroup(ids)
+            }
         }
         controller.onPlaceMarkerClick = { placeId ->
-            selectedPlaceId = placeId
-            // 第六轮：点开已有标记详情 → 关闭 pointed_information（两者互斥，均占底部卡片）
-            tapped = null
-            restoredFromPending = false
-            onPointedDismiss()
+            if (!showFilter) {
+                selectedPlaceId = placeId
+                tapped = null
+                restoredFromPending = false
+                onPointedDismiss()
+            }
         }
         controller.onMapClick = { lat, lng, poiName ->
             // 第十六轮：散开态下点地图空白 = 收起散开（不弹 pointed_information）
@@ -340,7 +352,7 @@ fun MapScreen(
             }
         }
         controller.onMapLongClick = { lat, lng ->
-            onLongPressPlace(lat, lng) // → S06 地图选点（§6 S03：长按 500ms 进 S06 带入坐标）
+            if (!filterCoversMap) onLongPressPlace(lat, lng)
         }
         controller.onFirstFix = { lat, lng ->
             if (suppressFirstFixMove) {
@@ -493,7 +505,12 @@ fun MapScreen(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center,
             ) {
-                Text(text = "地图不可用", fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
+                Text(
+                    text = "地图不可用",
+                    fontSize = 19.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.semantics { heading() },
+                )
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
                     text = "还没有配置地图密钥（Key）\n配置后即可查看底图、搜索地点",
@@ -506,7 +523,7 @@ fun MapScreen(
                 Box(
                     modifier = Modifier
                         .background(MaterialTheme.colorScheme.primary, RoundedCornerShape(14.dp))
-                        .clickable(onClick = onConfigureAk)
+                        .clickable(role = Role.Button, onClick = onConfigureAk)
                         .padding(horizontal = 22.dp, vertical = 12.dp),
                 ) {
                     Text(
@@ -518,9 +535,12 @@ fun MapScreen(
                 }
             }
         } else {
+            // 筛选面板或点位详情卡覆盖地图时，隐藏底图控件与 MapHost 语义，仅保留前景卡片
+            val mapControls = if (filterCoversMap || selectedPlace != null) Modifier.clearAndSetSemantics {} else Modifier
             MapHost(
                 controller = controller,
-                modifier = Modifier.fillMaxSize(),
+                modifier = mapControls.fillMaxSize(),
+                hiddenFromAccessibility = filterCoversMap || selectedPlace != null,
                 onMapCreated = {
                     mapReady = true
                     // P16（2026-11-02）：每次 MapView 新建都恢复相机快照（返回 S03 时不再跳回天安门）
@@ -554,7 +574,7 @@ fun MapScreen(
 
             // 顶部：城市下拉（P10）+ 搜索栏 + 路线按钮 + 临时 Key 入口
             Row(
-                modifier = Modifier
+                modifier = mapControls
                     .fillMaxWidth()
                     .statusBarsPadding()
                     .padding(horizontal = 14.dp, vertical = 10.dp),
@@ -569,7 +589,7 @@ fun MapScreen(
                     modifier = Modifier
                         .height(48.dp)
                         .border(2.dp, PrimaryColor, RoundedCornerShape(15.dp))
-                        .clickable { showCityPicker = true },
+                        .clickable(role = Role.Button) { showCityPicker = true },
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 10.dp),
@@ -592,8 +612,6 @@ fun MapScreen(
                     }
                 }
                 Spacer(modifier = Modifier.width(8.dp))
-                // P46（2026-11-03）问题6：设置按钮移到左下角后，搜索栏自动拉长（weight(1f) 占满剩余宽度）
-                // P48（2026-11-03）问题8：同样加 2dp 绿边
                 Surface(
                     shape = RoundedCornerShape(15.dp),
                     color = Color.White,
@@ -602,7 +620,7 @@ fun MapScreen(
                         .weight(1f)
                         .height(48.dp)
                         .border(2.dp, PrimaryColor, RoundedCornerShape(15.dp))
-                        .clickable(onClick = onOpenSearch),
+                        .clickable(role = Role.Button, onClick = onOpenSearch),
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 14.dp),
@@ -628,7 +646,7 @@ fun MapScreen(
                     modifier = Modifier
                         .size(48.dp)
                         .background(PrimaryColor, RoundedCornerShape(15.dp))
-                        .clickable(onClick = onOpenRoute),
+                        .clickable(role = Role.Button, onClick = onOpenRoute),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(imageVector = Icons.Filled.Route, contentDescription = "路线", tint = Color.White)
@@ -659,7 +677,7 @@ fun MapScreen(
             // 左侧悬浮按钮组：筛选 + 行程（P15，2026-11-02：上移到筛选图标原来的区域，
             // 即搜索栏下方左侧；行程图标加与筛选同宽的常驻绿边）
             Column(
-                modifier = Modifier
+                modifier = mapControls
                     .align(Alignment.TopStart)
                     .statusBarsPadding()
                     .padding(start = 14.dp, top = 76.dp),
@@ -669,7 +687,7 @@ fun MapScreen(
                 // 不再随「只看未到访」等筛选开关变粗变细
                 Box(
                     modifier = Modifier
-                        .size(44.dp)
+                        .size(48.dp)
                         .background(mapControlBg, RoundedCornerShape(14.dp))
                         .border(
                             width = 2.dp,
@@ -678,9 +696,14 @@ fun MapScreen(
                         )
                         // 第十六轮（互斥修复）：打开筛选时把已开的点位详情卡一并收起——
                         // 注释写互斥但此前只关临时点击卡，S07 详情卡会跟筛选面板抢底部
-                        .clickable {
+                        .clickable(role = Role.Button) {
+                            if (!showFilter) filterPanelHeightPx = 0
                             showFilter = true
                             selectedPlaceId = null
+                            if (spreadIds != null) {
+                                spreadIds = null
+                                controller.setSpreadGroup(null)
+                            }
                         },
                     contentAlignment = Alignment.Center,
                 ) {
@@ -694,14 +717,14 @@ fun MapScreen(
                 // 行程入口（M8：S23 行程列表；P15：2dp 绿边与筛选图标的选中边同宽）
                 Box(
                     modifier = Modifier
-                        .size(44.dp)
+                        .size(48.dp)
                         .background(mapControlBg, RoundedCornerShape(14.dp))
                         .border(
                             width = 2.dp,
                             color = PrimaryColor,
                             shape = RoundedCornerShape(14.dp),
                         )
-                        .clickable(onClick = onOpenTrips),
+                        .clickable(role = Role.Button, onClick = onOpenTrips),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
@@ -715,13 +738,13 @@ fun MapScreen(
             // P46（2026-11-03）问题6：设置按钮从顶部行移到左下角（地图比例尺稍上方），
             // 顶部搜索栏因此可以拉长；P48 问题8：加与行程按钮同宽同色的 2dp 绿边
             Box(
-                modifier = Modifier
+                modifier = mapControls
                     .align(Alignment.BottomStart)
                     .padding(start = 14.dp, bottom = 64.dp)
-                    .size(44.dp)
+                    .size(48.dp)
                     .background(mapControlBg, RoundedCornerShape(14.dp))
                     .border(2.dp, PrimaryColor, RoundedCornerShape(14.dp))
-                    .clickable(onClick = onConfigureAk),
+                    .clickable(role = Role.Button, onClick = onConfigureAk),
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
@@ -733,7 +756,7 @@ fun MapScreen(
 
             // 右下工具栈：＋（主色）+ 定位 + 放大 + 缩小（§6 S03 层级 4）
             Column(
-                modifier = Modifier
+                modifier = mapControls
                     .align(Alignment.BottomEnd)
                     .padding(end = 14.dp, bottom = 28.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -742,14 +765,14 @@ fun MapScreen(
                     shape = RoundedCornerShape(14.dp),
                     color = PrimaryColor,
                     shadowElevation = 2.dp,
-                    modifier = Modifier.semantics { contentDescription = "添加点位" },
                 ) {
                     Box(
                         // P66（2026-11-04）第四轮：点 ＋ 不再直接进 S06——先弹底部选择面板
                         // （通过搜索添加 / 从地图上选择点位 / 取消）
                         modifier = Modifier
-                            .size(44.dp)
-                            .clickable { showAddChooser = true },
+                            .size(48.dp)
+                            .semantics { contentDescription = "添加点位" }
+                            .clickable(role = Role.Button) { showAddChooser = true },
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
@@ -805,7 +828,7 @@ fun MapScreen(
             // 第六轮（2026-11-06）：pointed_information —— 单击地图弹出的点位信息框
             // （高度参考 444.jpg 绿框：名称/地址/坐标 + 取消/为该点位添加标记 两枚并列按钮）
             // R1（第七轮 2026-11-06）：暗色模式 = 黑底 + 名称/地址/坐标白字；删掉「信息」标题行
-            tapped?.let { t ->
+            tapped?.takeUnless { showFilter }?.let { t ->
                 val darkTheme = MaterialTheme.colorScheme.background.luminance() < 0.5f
                 val cardBg = if (darkTheme) Color.Black else Color.White
                 val titleColor = if (darkTheme) Color.White else Color(0xFF14171C)
@@ -952,7 +975,17 @@ fun MapScreen(
                             controller.clearFocusPadding()
                         },
                         onNavigateTo = { onNavigateToPlace(place.id) },
-                        onToggleVisited = { viewModel.toggleVisited(place) },
+                        onToggleVisited = {
+                            if (place.id !in visitedWrites) {
+                                visitedWrites = visitedWrites + place.id
+                                visitedWriteMessage = null
+                                viewModel.toggleVisited(place, visited = !place.visited) {
+                                    visitedWrites = visitedWrites - place.id
+                                }
+                            }
+                        },
+                        visitedSaving = place.id in visitedWrites,
+                        visitedWriteMessage = visitedWriteMessage,
                         onDelete = {
                             viewModel.deletePlace(place.id)
                             selectedPlaceId = null
@@ -976,7 +1009,7 @@ fun MapScreen(
             // ---- 第十六轮：叠点散开层 ----
             // 控制器已把组内点位按真位置画成小圆点；这里画细线 + 圆周散开图标（2–4 个）+ 底部列表。
             // 点散开图标/列表行 = 打开该点位的 S07；点地图空白/返回 = 收起散开。
-            if (spreadIds != null && mapAvailable) {
+            if (spreadIds != null && mapAvailable && !showFilter) {
                 val idsNow = spreadIds.orEmpty()
                 val members = idsNow.mapNotNull { id -> visiblePlaces.firstOrNull { it.id == id } }
                 val positions = remember(idsNow, spreadTick) { controller.screenPositionsOf(idsNow) }
@@ -1132,13 +1165,33 @@ fun MapScreen(
                 }
             }
 
+            if (!showFilter && !listMembership.hasResults) {
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .statusBarsPadding()
+                        .padding(start = 72.dp, top = 70.dp, end = 14.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    shadowElevation = 2.dp,
+                ) {
+                    ListFilterFeedback(
+                        membership = listMembership,
+                        onRetry = retryListMembership,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    )
+                }
+            }
+
             // S04 筛选面板（§6 S04）
             if (showFilter && mapAvailable) {
+                if (filterCoversMap) FilterMapInputShield()
                 Box(modifier = Modifier.align(Alignment.BottomCenter)) {
                     FilterPanel(
                     filter = filterState,
                     containerHeightPx = containerHeightPx,
                     visiblePlaces = visiblePlaces,
+                    listMembership = listMembership,
+                    onRetryListMembership = retryListMembership,
                     categoryInfo = categoriesById,
                     placesEmpty = places.isEmpty(),
                     provinceRows = provinceRows,
@@ -1223,57 +1276,57 @@ fun MapScreen(
             // R4（第七轮 2026-11-06）：删除滑动/下滑收起——改为 scrim + 底部面板，
             // 只有「取消」、点空白处或系统返回键收起（面板不可拖拽）
             if (showAddChooser) {
-                androidx.activity.compose.BackHandler(enabled = true) { showAddChooser = false }
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(Color(0x52000000))
-                        .clickable(onClick = { showAddChooser = false }),
+                Dialog(
+                    onDismissRequest = { showAddChooser = false },
+                    properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
                 ) {
-                    Surface(
-                        shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
-                        color = MaterialTheme.colorScheme.surface,
-                        shadowElevation = 8.dp,
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .fillMaxWidth()
-                            // 消费面板内空白处的点击（无涟漪），防止透传到 scrim 误收起
-                            .clickable(
-                                interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
-                                indication = null,
-                            ) {},
-                    ) {
-                        Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-                            Spacer(modifier = Modifier.height(10.dp))
-                            Box(
-                                modifier = Modifier
-                                    .size(width = 38.dp, height = 4.dp)
-                                    .background(MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(2.dp))
-                                    .align(Alignment.CenterHorizontally),
-                            )
-                            Spacer(modifier = Modifier.height(8.dp))
-                            AddChooserRow(
-                                icon = { Icon(Icons.Filled.Search, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(22.dp)) },
-                                text = "通过搜索添加",
-                            ) {
-                                showAddChooser = false
-                                onOpenSearch()
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color(0x52000000))
+                                .pointerInput(Unit) { detectTapGestures { showAddChooser = false } },
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
+                            color = MaterialTheme.colorScheme.surface,
+                            shadowElevation = 8.dp,
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .fillMaxWidth()
+                                .semantics { paneTitle = "添加点位" }
+                                .pointerInput(Unit) { detectTapGestures {} },
+                        ) {
+                            Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+                                Text(
+                                    text = "添加点位",
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(vertical = 12.dp).semantics { heading() },
+                                )
+                                AddChooserRow(
+                                    icon = { Icon(Icons.Filled.Search, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(22.dp)) },
+                                    text = "通过搜索添加",
+                                ) {
+                                    showAddChooser = false
+                                    onOpenSearch()
+                                }
+                                AddChooserRow(
+                                    icon = { Icon(Icons.Filled.LocationOn, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(22.dp)) },
+                                    text = "从地图上选择点位",
+                                ) {
+                                    showAddChooser = false
+                                    onAddPlace()
+                                }
+                                AddChooserRow(
+                                    icon = { Icon(Icons.Filled.Close, contentDescription = null, tint = TextSecondaryIcon, modifier = Modifier.size(22.dp)) },
+                                    text = "取消",
+                                ) {
+                                    showAddChooser = false
+                                }
+                                Spacer(modifier = Modifier.navigationBarsPadding())
+                                Spacer(modifier = Modifier.height(8.dp))
                             }
-                            AddChooserRow(
-                                icon = { Icon(Icons.Filled.LocationOn, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(22.dp)) },
-                                text = "从地图上选择点位",
-                            ) {
-                                showAddChooser = false
-                                onAddPlace()
-                            }
-                            AddChooserRow(
-                                icon = { Icon(Icons.Filled.Close, contentDescription = null, tint = TextSecondaryIcon, modifier = Modifier.size(22.dp)) },
-                                text = "取消",
-                            ) {
-                                showAddChooser = false
-                            }
-                            Spacer(modifier = Modifier.navigationBarsPadding())
-                            Spacer(modifier = Modifier.height(8.dp))
                         }
                     }
                 }
@@ -1293,7 +1346,7 @@ private fun AddChooserRow(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(13.dp))
-            .clickable(onClick = onClick)
+            .clickable(role = Role.Button, onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 14.dp),
     ) {
         icon()
@@ -1315,7 +1368,7 @@ private fun MapToolButton(
         Box(
             modifier = Modifier
                 .size(44.dp)
-                .clickable(onClick = onClick),
+                .clickable(role = Role.Button, onClick = onClick),
             contentAlignment = Alignment.Center,
         ) {
             content()

@@ -33,9 +33,11 @@ import androidx.compose.material.icons.filled.Navigation
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -51,6 +53,13 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -98,6 +107,8 @@ fun PlaceDetailCard(
     groupIndex: Int = -1,
     groupCount: Int = 0,
     onGroupMove: (delta: Int) -> Unit = {},
+    visitedSaving: Boolean = false,
+    visitedWriteMessage: String? = null,
 ) {
     val context = LocalContext.current
     var showMenu by remember { mutableStateOf(false) }
@@ -120,6 +131,7 @@ fun PlaceDetailCard(
         shadowElevation = 8.dp,
         modifier = Modifier
             .fillMaxWidth()
+            .semantics { paneTitle = "点位详情" }
             .graphicsLayer { translationY = dragY }
             .onGloballyPositioned { cardHeightPx(it.size.height) }
             .pointerInput(place.id) {
@@ -174,23 +186,14 @@ fun PlaceDetailCard(
                     fontWeight = FontWeight(680),
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).semantics { heading() },
                 )
-                Icon(
-                    imageVector = Icons.Filled.MoreVert,
-                    contentDescription = "更多操作",
-                    modifier = Modifier
-                        .size(28.dp)
-                        .clickable { showMenu = true },
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Icon(
-                    imageVector = Icons.Filled.Close,
-                    contentDescription = "关闭",
-                    modifier = Modifier
-                        .size(28.dp)
-                        .clickable(onClick = onDismiss),
-                )
+                IconButton(onClick = { showMenu = true }) {
+                    Icon(Icons.Filled.MoreVert, contentDescription = "更多操作")
+                }
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Filled.Close, contentDescription = "关闭点位详情")
+                }
             }
             // 第十六轮：散开组内左右切换（‹ 1/2 ›）——同组几乎重合的点位不用关卡片再点
             if (groupCount > 1 && groupIndex >= 0) {
@@ -239,11 +242,28 @@ fun PlaceDetailCard(
                         } ?: "已到访",
                         color = Color(0xFF2E9E6B),
                         filled = true,
-                        onClick = onToggleVisited,
+                        onClick = onToggleVisited.takeUnless { visitedSaving },
                     )
                 }
             }
             Spacer(modifier = Modifier.height(10.dp))
+
+            val visitStatus = visitedWriteMessage ?: when {
+                visitedSaving -> "正在保存到访状态…"
+                place.visited -> "已到访"
+                else -> "未到访"
+            }
+            Text(
+                text = visitStatus,
+                fontSize = 12.sp,
+                color = if (visitedWriteMessage != null) {
+                    MaterialTheme.colorScheme.error
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            )
+            Spacer(modifier = Modifier.height(6.dp))
 
             // 地址行 + 复制（第十六轮：坐标不再作为主信息展示——BD09 复制到别的地图会偏；
             // 无地址时显示「省-市」区域，仍没有则「暂无地址」）
@@ -411,21 +431,22 @@ fun PlaceDetailCard(
                     }
                 }
                 Spacer(modifier = Modifier.width(10.dp))
-                Surface(
-                    shape = RoundedCornerShape(13.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant,
-                    modifier = Modifier.size(44.dp),
+                // 单节点点击区：不套 Surface，避免 isContainer 容器语义在按钮旁多出
+                // 一个无标签焦点；背景、圆角、点击和语义都落在同一个 Box 上
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(RoundedCornerShape(13.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                        .clickable(role = Role.Button, onClick = onEdit)
+                        .semantics(mergeDescendants = true) { contentDescription = "编辑" },
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Box(
-                        modifier = Modifier.clickable(onClick = onEdit),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Edit,
-                            contentDescription = "编辑",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
+                    Icon(
+                        imageVector = Icons.Filled.Edit,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
             Spacer(modifier = Modifier.height(14.dp))
@@ -437,10 +458,14 @@ fun PlaceDetailCard(
     if (showMenu) {
         AlertDialog(
             onDismissRequest = { showMenu = false },
-            title = { Text(text = place.name, fontSize = 16.sp) },
+            modifier = Modifier.semantics { paneTitle = "点位更多操作" },
+            title = { Text(text = "「${place.name}」更多操作", fontSize = 16.sp) },
             text = {
                 Column {
-                    MenuItem(if (place.visited) "取消已到访" else "标记为已到访") {
+                    MenuItem(
+                        text = if (place.visited) "取消已到访" else "标记为已到访",
+                        enabled = !visitedSaving,
+                    ) {
                         onToggleVisited()
                         showMenu = false
                     }
@@ -450,8 +475,9 @@ fun PlaceDetailCard(
                     }
                 }
             },
-            confirmButton = {},
-            dismissButton = {},
+            confirmButton = {
+                TextButton(onClick = { showMenu = false }) { Text("关闭") }
+            },
         )
     }
 
@@ -676,6 +702,11 @@ private fun TagChip(
 ) {
     val bg = if (filled) color else color.copy(alpha = 0.1f)
     val fg = if (filled) Color.White else color
+    val clickModifier = if (onClick != null) {
+        Modifier.clickable(role = Role.Button, onClick = onClick)
+    } else {
+        Modifier
+    }
     Text(
         text = text,
         fontSize = 11.sp,
@@ -684,20 +715,20 @@ private fun TagChip(
         modifier = Modifier
             .clip(RoundedCornerShape(6.dp))
             .background(bg)
-            .clickable(enabled = onClick != null) { onClick?.invoke() }
+            .then(clickModifier)
             .padding(horizontal = 8.dp, vertical = 4.dp),
     )
 }
 
 @Composable
-private fun MenuItem(text: String, danger: Boolean = false, onClick: () -> Unit) {
+private fun MenuItem(text: String, danger: Boolean = false, enabled: Boolean = true, onClick: () -> Unit) {
     Text(
         text = text,
         fontSize = 14.sp,
         color = if (danger) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(vertical = 12.dp),
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .padding(vertical = 14.dp),
     )
 }

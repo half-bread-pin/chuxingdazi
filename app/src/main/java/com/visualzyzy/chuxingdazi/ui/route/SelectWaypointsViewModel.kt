@@ -6,6 +6,7 @@ import com.visualzyzy.chuxingdazi.data.db.entity.CategoryEntity
 import com.visualzyzy.chuxingdazi.data.db.entity.PlaceEntity
 import com.visualzyzy.chuxingdazi.data.repo.CategoryRepository
 import com.visualzyzy.chuxingdazi.data.repo.PlaceRepository
+import com.visualzyzy.chuxingdazi.ui.trip.DayRoute
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlin.math.atan2
@@ -38,50 +39,65 @@ class SelectWaypointsViewModel @Inject constructor(
     /** 已选（按顺序）。 */
     val selected = MutableStateFlow<List<PlaceEntity>>(emptyList())
     val toast = MutableStateFlow<String?>(null)
+    val selectionIssue = MutableStateFlow<String?>(null)
 
     /** 完成：写入单例回传给 S10。 */
     fun commitTransfer() {
-        routeTransfer.pendingWayStops = selected.value.map {
+        val stops = selected.value
+        if (stops.isEmpty() || stops.size > DayRoute.MAX_WAYPOINTS) return
+        routeTransfer.pendingWayStops = stops.map {
             StopPayload(name = it.name, lat = it.lat, lng = it.lng, placeId = it.id)
         }
     }
 
-    fun toggle(place: PlaceEntity) {
+    fun toggle(place: PlaceEntity, checked: Boolean? = null) {
         val list = selected.value
-        selected.value = if (list.any { it.id == place.id }) {
-            list.filterNot { it.id == place.id }
-        } else {
-            list + place
+        if (checked != null && checked == list.any { it.id == place.id }) return
+        when {
+            list.any { it.id == place.id } -> {
+                selected.value = list.filterNot { it.id == place.id }
+                selectionIssue.value = null
+            }
+            list.size < DayRoute.MAX_WAYPOINTS -> {
+                selected.value = list + place
+                selectionIssue.value = null
+            }
+            else -> selectionIssue.value = "本轮最多选择 ${DayRoute.MAX_WAYPOINTS} 个途经点"
         }
     }
 
-    fun move(from: Int, to: Int) {
-        if (from == to) return
+    fun move(from: Int, to: Int, expectedId: String? = null) {
+        if (expectedId != null && selected.value.getOrNull(from)?.id != expectedId) return
         val list = selected.value.toMutableList()
+        if (from == to || from !in list.indices || to !in list.indices) return
         val item = list.removeAt(from)
         list.add(to, item)
         selected.value = list
     }
 
-    fun removeAt(index: Int) {
-        selected.value = selected.value.toMutableList().apply { removeAt(index) }
+    fun removeAt(index: Int, expectedId: String? = null) {
+        val list = selected.value
+        if (index !in list.indices || (expectedId != null && list[index].id != expectedId)) return
+        selected.value = list.toMutableList().apply { removeAt(index) }
+        selectionIssue.value = null
     }
 
     fun consumeToast() {
         toast.value = null
     }
 
-    /** 2-opt 局部改进（点数 ≤8 时毫秒级；不改用户给的端点语义——首尾也参与交换的候选）。 */
+    /** 根据直线距离局部优化当前点位顺序，首尾也可移动。 */
     fun twoOpt() {
         val list = selected.value
         if (list.size < 3) {
             toast.value = "至少选 3 个点才需要优化"
             return
         }
-        val pts = list.map { it.lat to it.lng }
-        val before = pathLength(pts)
+        fun distance(places: List<PlaceEntity>) = pathLength(places.map { it.lat to it.lng })
+        val before = distance(list)
         var improved = true
-        val cur = pts.toMutableList()
+        val cur = list.toMutableList()
+        var currentDistance = before
         var guard = 0
         while (improved && guard < 64) {
             improved = false
@@ -89,18 +105,19 @@ class SelectWaypointsViewModel @Inject constructor(
             for (i in 0 until cur.size - 1) {
                 for (j in i + 1 until cur.size) {
                     val candidate = cur.subList(0, i) + cur.subList(i, j + 1).reversed() + cur.subList(j + 1, cur.size)
-                    if (pathLength(candidate) < pathLength(cur) - 1e-6) {
+                    val candidateDistance = distance(candidate)
+                    if (candidateDistance < currentDistance - 1e-6) {
                         cur.clear()
                         cur.addAll(candidate)
+                        currentDistance = candidateDistance
                         improved = true
                     }
                 }
             }
         }
-        if (pathLength(cur) < before - 1.0) {
-            val order = cur.map { p -> list.first { it.lat == p.first && it.lng == p.second } }
-            selected.value = order
-            toast.value = "已调整为少走一些路"
+        if (currentDistance < before - 1.0) {
+            selected.value = cur.toList()
+            toast.value = "已按直线距离调整顺序"
         } else {
             toast.value = "当前顺序已经比较顺了"
         }

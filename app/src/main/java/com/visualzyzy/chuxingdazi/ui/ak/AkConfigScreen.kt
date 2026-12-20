@@ -16,10 +16,15 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -33,6 +38,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -44,6 +55,7 @@ import com.visualzyzy.chuxingdazi.ui.theme.Primary
 import com.visualzyzy.chuxingdazi.ui.theme.TextSecondary
 import java.security.MessageDigest
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -64,15 +76,56 @@ fun AkConfigScreen(
     var resultMessage by remember { mutableStateOf<String?>(null) }
     var resultOk by remember { mutableStateOf(false) }
 
+    fun submit(verify: Boolean) {
+        if (validating || key.isBlank()) return
+        val submittedKey = key
+        validating = true
+        resultMessage = null
+        scope.launch {
+            try {
+                val result = if (verify) validateKey(context, submittedKey) else ValidateResult.Success
+                if (result is ValidateResult.Failure) {
+                    resultOk = false
+                    resultMessage = result.message
+                    return@launch
+                }
+                Prefs.setSdkKey(context, submittedKey)
+                resultOk = true
+                if (verify) {
+                    resultMessage = "校验通过，正在进入…"
+                    TencentSdk.applyKey(submittedKey)
+                    onDone()
+                } else {
+                    resultMessage = "已保存，正在重启应用…"
+                    delay(300)
+                    restartApp(context)
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                resultMessage = if (resultOk) "密钥已保存，请重新打开应用" else "未能完成配置，请重试"
+            } finally {
+                validating = false
+            }
+        }
+    }
+
     Surface(modifier = modifier.fillMaxSize()) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .systemBarsPadding()
+                .imePadding()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 24.dp),
         ) {
             Spacer(modifier = Modifier.height(16.dp))
-            Text(text = "配置地图密钥", fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
+            Text(
+                text = "配置地图密钥",
+                fontSize = 19.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.semantics { heading() },
+            )
             Spacer(modifier = Modifier.height(10.dp))
             Text(
                 text = "地图与导航能力由腾讯位置服务提供。用您的腾讯位置服务账号创建应用（填本应用包名并启用产品）申请一个免费 key，填到这里，一次配置长期有效。",
@@ -98,7 +151,7 @@ fun AkConfigScreen(
                     fontSize = 12.5.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = Primary,
-                    modifier = Modifier.clickable {
+                    modifier = Modifier.heightIn(min = 48.dp).clickable(role = Role.Button) {
                         val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE)
                             as android.content.ClipboardManager
                         cm.setPrimaryClip(
@@ -114,11 +167,16 @@ fun AkConfigScreen(
 
             Spacer(modifier = Modifier.height(20.dp))
 
-            Text(text = "密钥（Key）", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-            Spacer(modifier = Modifier.height(8.dp))
             androidx.compose.material3.TextField(
                 value = key,
-                onValueChange = { key = it.trim() }, // 粘贴时去首尾空格与换行
+                onValueChange = {
+                    key = it.trim()
+                    resultMessage = null
+                    resultOk = false
+                },
+                label = { Text("密钥（Key）") },
+                enabled = !validating,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                 singleLine = true,
                 // 第十六轮：key 默认遮罩显示（防止旁人瞥见；粘贴不受影响）
                 visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
@@ -143,7 +201,8 @@ fun AkConfigScreen(
                         text = msg,
                         fontSize = 12.5.sp,
                         color = if (resultOk) Color(0xFF1F7A45) else Color(0xFFB3382E),
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
                         lineHeight = 17.sp,
                     )
                 }
@@ -155,13 +214,8 @@ fun AkConfigScreen(
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.primary,
                         fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.clickable {
-                            scope.launch {
-                                Prefs.setSdkKey(context, key)
-                                delay(300) // 确保 DataStore 落盘后再重启
-                                restartApp(context)
-                            }
-                        },
+                        modifier = Modifier.heightIn(min = 48.dp)
+                            .clickable(enabled = !validating, role = Role.Button) { submit(verify = false) },
                     )
                 }
             }
@@ -177,27 +231,8 @@ fun AkConfigScreen(
                         if (validating || key.isBlank()) MaterialTheme.colorScheme.surfaceVariant else Primary,
                         RoundedCornerShape(14.dp),
                     )
-                    .clickable(enabled = !validating && key.isNotBlank()) {
-                        scope.launch {
-                            validating = true
-                            resultMessage = null
-                            val res = validateKey(context, key)
-                            validating = false
-                            when (res) {
-                                is ValidateResult.Success -> {
-                                    resultOk = true
-                                    resultMessage = "校验通过，正在进入…"
-                                    Prefs.setSdkKey(context, key)
-                                    // 决策 #114：key 即时生效（无需重启）——lbssearch/地图/导航运行时注入都读它
-                                    com.visualzyzy.chuxingdazi.data.tencent.TencentSdk.applyKey(key)
-                                    onDone()
-                                }
-                                is ValidateResult.Failure -> {
-                                    resultOk = false
-                                    resultMessage = res.message
-                                }
-                            }
-                        }
+                    .clickable(enabled = !validating && key.isNotBlank(), role = Role.Button) {
+                        submit(verify = true)
                     },
                 contentAlignment = Alignment.Center,
             ) {
@@ -213,8 +248,8 @@ fun AkConfigScreen(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(44.dp)
-                    .clickable(onClick = onDone), // 稍后配置：进主地图（地图区显示不可用占位）
+                    .heightIn(min = 48.dp)
+                    .clickable(enabled = !validating, role = Role.Button, onClick = onDone),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(text = "稍后配置", fontSize = 14.sp, color = TextSecondary)

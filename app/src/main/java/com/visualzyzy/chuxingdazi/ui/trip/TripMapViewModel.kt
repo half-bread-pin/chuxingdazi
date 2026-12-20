@@ -36,6 +36,13 @@ data class TripMapNode(
     val overnightEndAbs: Int? = null,
 )
 
+/** 天筛选保留全程编号，过夜合并节点在所属的每一天用同一个号。 */
+internal fun tripMapOrderedNodes(
+    nodes: List<TripMapNode>,
+    day: Int?,
+): List<IndexedValue<TripMapNode>> =
+    nodes.withIndex().filter { day == null || day in it.value.dayOffsets }
+
 @HiltViewModel
 class TripMapViewModel @Inject constructor(
     savedStateHandle: SavedStateHandle,
@@ -46,17 +53,22 @@ class TripMapViewModel @Inject constructor(
     val trip = MutableStateFlow<TripEntity?>(null)
     val nodes = MutableStateFlow<List<TripMapNode>>(emptyList())
     val unscheduledCount = MutableStateFlow(0)
+    val loading = MutableStateFlow(true)
+    val startDate = MutableStateFlow(LocalDate.now())
 
     init {
         val tripId = savedStateHandle.get<String>("tripId").orEmpty()
-        if (tripId.isNotBlank()) load(tripId)
+        if (tripId.isNotBlank()) load(tripId) else loading.value = false
     }
 
     private fun load(tripId: String) {
         viewModelScope.launch {
             trip.value = tripRepository.getById(tripId)
             val rows = tripRepository.schedulesForTrip(tripId)
-            val start = TripTime.tripStart(trip.value?.startDate)
+            val start = TripTime.parse(trip.value?.startDate)
+                ?: rows.minOfOrNull { it.schedule.planDate }?.let(TripTime::parse)
+                ?: LocalDate.now()
+            startDate.value = start
             // 2026-11-23 #6：先按绝对时间排序，再逐对检查「过夜段 + 次日早段同点位」合并。
             // 合并三条件：A.placeId == B.placeId；A 跨天（endMin ≥ 1440）；B 的 planDate 恰为
             // A 的结束日。合并后一个节点一个号，坐标取该点位，所属天 = {A 起始天, B 所属天}；
@@ -109,6 +121,8 @@ class TripMapViewModel @Inject constructor(
                             startMin = a.schedule.startMin,
                             colorHex = null,
                             startAbs = aStartAbs,
+                            overnightStartAbs = aStartAbs.takeIf { a.schedule.endMin >= 1440 },
+                            overnightEndAbs = (aDay * 1440 + a.schedule.endMin).takeIf { a.schedule.endMin >= 1440 },
                         ),
                     )
                     i += 1
@@ -116,6 +130,7 @@ class TripMapViewModel @Inject constructor(
             }
             nodes.value = built.sortedBy { it.startAbs }
             unscheduledCount.value = tripRepository.unscheduledPlaces(tripId).size
+            loading.value = false
         }
     }
 }

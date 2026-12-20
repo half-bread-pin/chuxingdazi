@@ -30,8 +30,9 @@ android {
         applicationId = "com.visualzyzy.chuxingdazi"
         minSdk = 24
         targetSdk = 34
-        versionCode = 3
-        versionName = "1.2.0"
+        versionCode = 4
+        versionName = "1.3.0"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         multiDexEnabled = true
         // 按 ABI 出小包：-PtargetAbi=arm64-v8a（真机红米）；不传该参数保持 universal 现状
         val targetAbi = (project.findProperty("targetAbi") as? String)?.takeIf { it.isNotBlank() }
@@ -192,6 +193,12 @@ dependencies {
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.0.4")
 
     debugImplementation(libs.androidx.compose.ui.tooling)
+    debugImplementation(libs.androidx.compose.ui.test.manifest)
+
+    androidTestImplementation(platform(libs.androidx.compose.bom))
+    androidTestImplementation(libs.androidx.compose.ui.test.junit4)
+    androidTestImplementation(libs.androidx.test.runner)
+    androidTestImplementation(libs.androidx.test.espresso.core)
 
     // 单元测试（Robolectric 提供 Android 环境跑 Room）
     testImplementation(libs.junit)

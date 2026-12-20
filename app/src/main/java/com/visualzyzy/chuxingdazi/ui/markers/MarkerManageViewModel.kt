@@ -14,12 +14,24 @@ import com.visualzyzy.chuxingdazi.data.db.entity.PlaceEntity
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+
+internal sealed interface MarkerPlacesState {
+    data object Loading : MarkerPlacesState
+    data object Failed : MarkerPlacesState
+    data class Loaded(val places: List<PlaceEntity>) : MarkerPlacesState
+}
 
 /**
  * P76（2026-11-05）S29 标记管理（§6 S13 设置 → 点位显示）：管理已入库的标记。
@@ -34,8 +46,20 @@ class MarkerManageViewModel @Inject constructor(
     categoryRepository: CategoryRepository,
 ) : ViewModel() {
 
-    val places: StateFlow<List<PlaceEntity>> =
-        placeRepository.observeAll().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    private val placeLoadAttempt = MutableStateFlow(0)
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    internal val placesState: StateFlow<MarkerPlacesState> =
+        placeLoadAttempt.flatMapLatest {
+            placeRepository.observeAll()
+                .map<List<PlaceEntity>, MarkerPlacesState> { MarkerPlacesState.Loaded(it) }
+                .onStart { emit(MarkerPlacesState.Loading) }
+                .catch { emit(MarkerPlacesState.Failed) }
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), MarkerPlacesState.Loading)
+
+    internal fun retryPlaces() {
+        placeLoadAttempt.update { it + 1 }
+    }
 
     val categories: StateFlow<List<CategoryEntity>> =
         categoryRepository.observeAll().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())

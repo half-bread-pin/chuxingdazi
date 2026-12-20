@@ -189,6 +189,12 @@ interface TripRepository {
      */
     suspend fun updateScheduleVersioned(schedule: ScheduleEntity, expectedUpdatedAt: Long): Pair<ScheduleEntity, Long>
 
+    /** 整段按天移动时，按当前行程已填写的开始/结束日期在同一事务校验并写入；无法解析的已填日期同样拒绝。 */
+    suspend fun shiftScheduleWithinTripVersioned(
+        schedule: ScheduleEntity,
+        expectedUpdatedAt: Long,
+    ): Pair<ScheduleEntity, Long>
+
     /**
      * 交换两段安排的开始时间（上移/下移）：同一事务内读两行、分别做版本比对、一起写入，
      * 只推进所属行程聚合版本一次。
@@ -530,6 +536,17 @@ class TripRepositoryImpl @Inject constructor(
     override suspend fun updateScheduleVersioned(
         schedule: ScheduleEntity,
         expectedUpdatedAt: Long,
+    ): Pair<ScheduleEntity, Long> = updateSchedule(schedule, expectedUpdatedAt, requireWithinTrip = false)
+
+    override suspend fun shiftScheduleWithinTripVersioned(
+        schedule: ScheduleEntity,
+        expectedUpdatedAt: Long,
+    ): Pair<ScheduleEntity, Long> = updateSchedule(schedule, expectedUpdatedAt, requireWithinTrip = true)
+
+    private suspend fun updateSchedule(
+        schedule: ScheduleEntity,
+        expectedUpdatedAt: Long,
+        requireWithinTrip: Boolean,
     ): Pair<ScheduleEntity, Long> {
         Versioning.requireExpected(expectedUpdatedAt)
         requireScheduleTimeRange(schedule)
@@ -539,6 +556,10 @@ class TripRepositoryImpl @Inject constructor(
                 throw VersionConflictException(expectedUpdatedAt, current.updatedAt)
             }
             val trip = tripDao.getById(current.tripId) ?: throw IllegalArgumentException("行程不存在")
+            if (requireWithinTrip) {
+                // 只填一侧日期时同样约束对应边界；已填但无法解析的日期直接拒绝。
+                TripScheduleRange.requireFitsWithinNullable(schedule, trip.startDate, trip.endDate)
+            }
 
             val unchanged = current.planDate == schedule.planDate &&
                 current.startMin == schedule.startMin &&

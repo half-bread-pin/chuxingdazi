@@ -1,8 +1,6 @@
 package com.visualzyzy.chuxingdazi.ui.list
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -10,7 +8,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -18,19 +15,27 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -39,12 +44,25 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
@@ -57,21 +75,43 @@ import com.visualzyzy.chuxingdazi.data.db.entity.PlaceEntity
 import com.visualzyzy.chuxingdazi.data.repo.CategoryRepository
 import com.visualzyzy.chuxingdazi.data.repo.ListRepository
 import com.visualzyzy.chuxingdazi.data.repo.PlaceRepository
+import com.visualzyzy.chuxingdazi.ui.common.PlaceSearchBar
+import com.visualzyzy.chuxingdazi.ui.common.PlaceSearchBarsSection
+import com.visualzyzy.chuxingdazi.ui.common.filterPlacesBySearchBars
+import com.visualzyzy.chuxingdazi.ui.common.regionLabelOf
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
-/**
- * S28 清单详情（§6 S28，第七轮 2026-11-06 实现）。
- * 入口 = S27 点具体清单；出口 = 返回 / 返回键 → S27。
- * 功能（按用户本轮要求）：添加点位到清单（底部浮层多选 + 搜索选点）、移出清单；
- * 搜索逻辑与标记管理界面一致（名称/地址，含省份-城市）；点位数量级未知 → 全部走 DB 实时流。
- * 「移出清单」= 只删 place_list 关系，点位本体保留（§5.3 删除语义）。
- */
+internal enum class MemberAddStatus(val label: String) {
+    Pending("正在核对"),
+    Added("已添加"),
+    AlreadyPresent("已在清单"),
+    Failed("添加失败"),
+    Unverified("结果待核对"),
+}
+
+internal data class MemberAddItem(
+    val place: PlaceEntity,
+    val status: MemberAddStatus = MemberAddStatus.Pending,
+)
+
+internal data class MemberAddBatch(
+    val items: List<MemberAddItem>,
+    val running: Boolean = true,
+) {
+    val canRetry: Boolean get() = !running && items.any { it.status == MemberAddStatus.Failed || it.status == MemberAddStatus.Unverified }
+}
+
+internal data class MemberRemoval(val place: PlaceEntity, val running: Boolean, val succeeded: Boolean = false)
+
 @HiltViewModel
 class ListDetailViewModel @Inject constructor(
     savedStateHandle: SavedStateHandle,
@@ -95,18 +135,96 @@ class ListDetailViewModel @Inject constructor(
     val allPlaces: StateFlow<List<PlaceEntity>> = placeRepository.observeAll()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    val memberIds: StateFlow<Set<String>> = listRepository.observePlaceIdsInList(listId)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptySet())
+    val memberIds: StateFlow<Set<String>?> = listRepository.observePlaceIdsInList(listId)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
     val categories: StateFlow<List<CategoryEntity>> = categoryRepository.observeAll()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    fun removePlace(placeId: String) {
-        viewModelScope.launch { listRepository.removePlace(placeId, listId) }
+    private val _batch = MutableStateFlow<MemberAddBatch?>(null)
+    internal val batch = _batch.asStateFlow()
+
+    private val _removal = MutableStateFlow<MemberRemoval?>(null)
+    internal val removal = _removal.asStateFlow()
+
+    fun removePlace(place: PlaceEntity) {
+        if (_removal.value?.running == true || _batch.value?.running == true) return
+        _removal.value = MemberRemoval(place, running = true)
+        viewModelScope.launch {
+            try {
+                listRepository.removePlace(place.id, listId)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                // 写入返回异常时仍需核对关系是否已提交。
+            }
+            val removed = try {
+                !listRepository.isPlaceInList(place.id, listId)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                false
+            }
+            _removal.value = MemberRemoval(place, running = false, succeeded = removed)
+        }
     }
 
-    fun addPlaces(placeIds: Collection<String>) {
-        viewModelScope.launch { placeIds.forEach { listRepository.addPlace(it, listId) } }
+    fun addPlaces(places: Collection<PlaceEntity>) {
+        if (_batch.value != null || _removal.value?.running == true || places.isEmpty()) return
+        submit(places.distinctBy { it.id }.map { MemberAddItem(it) })
+    }
+
+    fun retryMissingPlaces() {
+        val current = _batch.value ?: return
+        if (!current.canRetry) return
+        submit(current.items.map { item ->
+            when (item.status) {
+                MemberAddStatus.Failed, MemberAddStatus.Unverified -> item.copy(status = MemberAddStatus.Pending)
+                else -> item
+            }
+        })
+    }
+
+    fun clearResult() {
+        if (_batch.value?.running != true) _batch.value = null
+    }
+
+    private fun submit(items: List<MemberAddItem>) {
+        _batch.value = MemberAddBatch(items)
+        viewModelScope.launch {
+            val results = items.toMutableList()
+            items.forEachIndexed { index, item ->
+                if (item.status == MemberAddStatus.Pending) {
+                    results[index] = item.copy(status = addMember(item.place.id))
+                    _batch.value = MemberAddBatch(results.toList())
+                }
+            }
+            _batch.value = MemberAddBatch(results.toList(), running = false)
+        }
+    }
+
+    private suspend fun addMember(placeId: String): MemberAddStatus {
+        try {
+            if (listRepository.isPlaceInList(placeId, listId)) return MemberAddStatus.AlreadyPresent
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            return MemberAddStatus.Unverified
+        }
+        try {
+            listRepository.addPlace(placeId, listId)
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            // 写入返回异常时仍需核对关系是否已提交。
+        }
+        return try {
+            if (listRepository.isPlaceInList(placeId, listId)) MemberAddStatus.Added else MemberAddStatus.Failed
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            MemberAddStatus.Unverified
+        }
     }
 }
 
@@ -122,11 +240,18 @@ fun ListDetailScreen(
     val categories by viewModel.categories.collectAsStateWithLifecycle()
     val categoriesById = remember(categories) { categories.associateBy { it.id } }
 
-    // 第九轮（2026-11-08）：搜索改为与 S29 标记管理同一套多模式搜索（名称/地区/分类弹层），
-    // 顶部筛选与「添加点位」浮层共用 ui/common/PlaceSearchBars。
-    var searchBars by remember { mutableStateOf(listOf(com.visualzyzy.chuxingdazi.ui.common.PlaceSearchBar())) }
+    val batch by viewModel.batch.collectAsStateWithLifecycle()
+    val removal by viewModel.removal.collectAsStateWithLifecycle()
+    val addFocus = remember { FocusRequester() }
+    var restoreAddFocus by remember { mutableStateOf(false) }
+    var removeTarget by remember { mutableStateOf<PlaceEntity?>(null) }
+    var focusAfterRemoval by remember { mutableStateOf<List<String>>(emptyList()) }
+    val removeFocus = remember { mutableMapOf<String, FocusRequester>() }
+    val addList = listMeta?.name ?: "清单"
+
+    var searchBars by remember { mutableStateOf(listOf(PlaceSearchBar())) }
     var showAddSheet by remember { mutableStateOf(false) }
-    var addBars by remember { mutableStateOf(listOf(com.visualzyzy.chuxingdazi.ui.common.PlaceSearchBar())) }
+    var addBars by remember { mutableStateOf(listOf(PlaceSearchBar())) }
     var selectedForAdd by remember { mutableStateOf(setOf<String>()) }
 
     val markedProvinces = remember(allPlaces) {
@@ -134,7 +259,7 @@ fun ListDetailScreen(
     }
 
     val filteredRows = remember(rows, searchBars) {
-        val filtered = com.visualzyzy.chuxingdazi.ui.common.filterPlacesBySearchBars(
+        val filtered = filterPlacesBySearchBars(
             places = rows.map { it.place },
             bars = searchBars,
         )
@@ -142,12 +267,32 @@ fun ListDetailScreen(
         rows.filter { it.place.id in ids }
     }
 
+    LaunchedEffect(showAddSheet, restoreAddFocus) {
+        if (!showAddSheet && restoreAddFocus) {
+            addFocus.requestFocus()
+            restoreAddFocus = false
+        }
+    }
+    LaunchedEffect(removeTarget, removal, rows, focusAfterRemoval) {
+        val completed = removal ?: return@LaunchedEffect
+        if (removeTarget != null || completed.running || focusAfterRemoval.isEmpty()) return@LaunchedEffect
+        if (completed.succeeded && rows.any { it.place.id == completed.place.id }) return@LaunchedEffect
+        val target = if (completed.succeeded) {
+            focusAfterRemoval.firstNotNullOfOrNull(removeFocus::get) ?: addFocus
+        } else {
+            removeFocus[completed.place.id] ?: addFocus
+        }
+        target.requestFocus()
+        focusAfterRemoval = emptyList()
+    }
+
     val addCandidates = remember(allPlaces, memberIds, addBars) {
-        val matched = com.visualzyzy.chuxingdazi.ui.common.filterPlacesBySearchBars(
+        val currentMembers = memberIds ?: return@remember emptyList()
+        val matched = filterPlacesBySearchBars(
             places = allPlaces,
             bars = addBars,
         )
-        matched.filter { it.id !in memberIds }
+        matched.filter { it.id !in currentMembers }
     }
 
     Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
@@ -159,13 +304,9 @@ fun ListDetailScreen(
                     .padding(horizontal = 16.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                    contentDescription = "返回",
-                    modifier = Modifier
-                        .size(26.dp)
-                        .clickable(onClick = onClose),
-                )
+                IconButton(onClick = onClose) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回清单列表")
+                }
                 Spacer(modifier = Modifier.width(10.dp))
                 listMeta?.let { list ->
                     Box(
@@ -181,12 +322,12 @@ fun ListDetailScreen(
                     Spacer(modifier = Modifier.width(8.dp))
                 }
                 Text(
-                    text = listMeta?.name ?: "清单",
+                    text = addList,
                     fontSize = 17.sp,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).semantics { heading() },
                 )
                 Text(
                     text = "${rows.size} 个点位",
@@ -196,14 +337,25 @@ fun ListDetailScreen(
             }
             Spacer(modifier = Modifier.height(4.dp))
 
-            com.visualzyzy.chuxingdazi.ui.common.PlaceSearchBarsSection(
+            PlaceSearchBarsSection(
                 bars = searchBars,
                 onBarsChange = { searchBars = it },
                 categories = categories,
                 markedProvinces = markedProvinces,
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
             )
-            Spacer(modifier = Modifier.height(2.dp))
+
+
+            removal?.takeUnless { it.running }?.let { result ->
+                Text(
+                    text = if (result.succeeded) "已从「$addList」移出「${result.place.name}」，点位仍保留"
+                        else "未能确认「${result.place.name}」已移出，请核对清单后重试",
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp).semantics {
+                        liveRegion = LiveRegionMode.Polite
+                    },
+                    color = if (result.succeeded) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
+                )
+            }
 
             LazyColumn(
                 modifier = Modifier
@@ -243,12 +395,10 @@ fun ListDetailScreen(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 Text(
-                                    // 第十六轮：副标题改「地址/区域 · 分类名」，不再拼经纬度
-                                    //（清单行此前「地址 · 经纬度」截成一行，坐标对用户没有可读价值）
-                                    // 遗留 #9（2026-11-18）：区域回退改 regionLabelOf——直辖市省市同名不再「北京市-北京市」
+                                                                    //（清单行此前「地址 · 经纬度」截成一行，坐标对用户没有可读价值）
                                     text = listOfNotNull(
                                         place.address
-                                            ?: com.visualzyzy.chuxingdazi.ui.common.regionLabelOf(place.province, place.city)
+                                            ?: regionLabelOf(place.province, place.city)
                                             ?: "暂无地址",
                                         category?.name,
                                     ).joinToString(" · "),
@@ -258,15 +408,18 @@ fun ListDetailScreen(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                            Text(
-                                text = "移出",
-                                fontSize = 12.5.sp,
-                                color = MaterialTheme.colorScheme.error,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(9.dp))
-                                    .clickable { viewModel.removePlace(place.id) }
-                                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                            )
+                            val focus = remember { FocusRequester() }
+                            androidx.compose.runtime.DisposableEffect(place.id, focus) {
+                                removeFocus[place.id] = focus
+                                onDispose { removeFocus.remove(place.id) }
+                            }
+                            TextButton(
+                                enabled = removal?.running != true,
+                                onClick = { removeTarget = place },
+                                modifier = Modifier.focusRequester(focus).semantics {
+                                    contentDescription = "移出 ${place.name}"
+                                },
+                            ) { Text("移出", color = MaterialTheme.colorScheme.error) }
                         }
                     }
                 }
@@ -284,174 +437,169 @@ fun ListDetailScreen(
                     }
                 }
             }
-            Spacer(modifier = Modifier.navigationBarsPadding())
+            Button(
+                onClick = {
+                    addBars = listOf(PlaceSearchBar())
+                    selectedForAdd = emptySet()
+                    viewModel.clearResult()
+                    showAddSheet = true
+                },
+                enabled = listMeta != null && removal?.running != true,
+                modifier = Modifier.fillMaxWidth().navigationBarsPadding().padding(16.dp).focusRequester(addFocus),
+            ) { Text("＋ 添加点位") }
+        }
+    }
 
-            // 底部通栏：＋ 添加点位
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(16.dp)
-                    .navigationBarsPadding()
-                    .height(46.dp)
-                    .background(
-                        com.visualzyzy.chuxingdazi.ui.theme.Primary,
-                        RoundedCornerShape(14.dp),
+    removeTarget?.let { place ->
+        val placeDetails = placeAddress(place)
+        AlertDialog(
+            onDismissRequest = { removeTarget = null },
+            title = { Text("移出「${place.name}」？") },
+            text = { Text("从「$addList」移出该点位。点位仍保留。\n$placeDetails") },
+            confirmButton = {
+                TextButton(onClick = {
+                    val index = filteredRows.indexOfFirst { it.place.id == place.id }
+                    focusAfterRemoval = listOfNotNull(
+                        filteredRows.getOrNull(index + 1)?.place?.id,
+                        filteredRows.getOrNull(index - 1)?.place?.id,
+                        place.id,
                     )
-                    .clickable {
-                        addBars = listOf(com.visualzyzy.chuxingdazi.ui.common.PlaceSearchBar())
-                        selectedForAdd = emptySet()
-                        showAddSheet = true
-                    },
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(text = "＋ 添加点位", color = Color.White, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
+                    viewModel.removePlace(place)
+                    removeTarget = null
+                }) { Text("确认移出") }
+            },
+            dismissButton = { TextButton(onClick = { removeTarget = null }) { Text("取消") } },
+        )
+    }
+
+    if (showAddSheet) {
+        val pending = batch?.running == true
+        val close = {
+            if (!pending) {
+                viewModel.clearResult()
+                restoreAddFocus = true
+                showAddSheet = false
             }
         }
-
-        // 添加浮层：scrim + 底部面板（多选 + 搜索选点，逻辑同标记管理）
-        if (showAddSheet) {
-            androidx.activity.compose.BackHandler(enabled = true) { showAddSheet = false }
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color(0x52000000))
-                    .clickable(onClick = { showAddSheet = false }),
+        val title = "添加点位到「$addList」"
+        Dialog(
+            onDismissRequest = close,
+            properties = DialogProperties(
+                usePlatformDefaultWidth = false,
+                dismissOnBackPress = !pending,
+                dismissOnClickOutside = !pending,
+            ),
+        ) {
+            val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
+            SideEffect { dialogWindow?.setGravity(android.view.Gravity.BOTTOM) }
+            Surface(
+                shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
+                modifier = Modifier.fillMaxWidth().semantics { paneTitle = title },
             ) {
-                Surface(
-                    shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
-                    color = MaterialTheme.colorScheme.surface,
-                    shadowElevation = 8.dp,
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
-                        .clickable(
-                            interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
-                            indication = null,
-                        ) {},
-                ) {
-                    Column(modifier = Modifier.padding(16.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = "添加点位到「${listMeta?.name.orEmpty()}」",
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Icon(
-                                imageVector = Icons.Filled.Close,
-                                contentDescription = "关闭",
-                                modifier = Modifier
-                                    .size(22.dp)
-                                    .clickable { showAddSheet = false },
-                            )
+                Column(modifier = Modifier.navigationBarsPadding().padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(title, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f).semantics { heading() })
+                        IconButton(onClick = close, enabled = !pending) {
+                            Icon(Icons.Filled.Close, contentDescription = "关闭添加点位")
                         }
-                        Spacer(modifier = Modifier.height(10.dp))
-                        com.visualzyzy.chuxingdazi.ui.common.PlaceSearchBarsSection(
+                    }
+
+                    val result = batch
+                    if (result == null) {
+                        PlaceSearchBarsSection(
                             bars = addBars,
                             onBarsChange = { addBars = it },
                             categories = categories,
                             markedProvinces = markedProvinces,
                         )
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Column(modifier = Modifier.height(320.dp).verticalScroll(rememberScrollState())) {
-                            addCandidates.forEach { place ->
+                        val currentMembers = memberIds
+                        val selectedPlaces = if (currentMembers == null) emptyList()
+                            else allPlaces.filter { it.id in selectedForAdd && it.id !in currentMembers }
+                        Text("已选 ${selectedPlaces.size} 个点位", modifier = Modifier.padding(vertical = 6.dp).semantics {
+                            liveRegion = LiveRegionMode.Polite
+                        })
+                        LazyColumn(Modifier.heightIn(max = 320.dp).weight(1f, fill = false)) {
+                            items(addCandidates, key = { it.id }) { place ->
                                 val selected = place.id in selectedForAdd
                                 Row(
+                                    modifier = Modifier.fillMaxWidth().sizeIn(minHeight = 48.dp).toggleable(
+                                        value = selected,
+                                        role = Role.Checkbox,
+                                        onValueChange = { checked ->
+                                            selectedForAdd = if (checked) selectedForAdd + place.id else selectedForAdd - place.id
+                                        },
+                                    ).padding(vertical = 8.dp),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable {
-                                            selectedForAdd = if (selected) selectedForAdd - place.id else selectedForAdd + place.id
-                                        }
-                                        .padding(vertical = 8.dp),
                                 ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(20.dp)
-                                            .border(
-                                                width = if (selected) 0.dp else 1.5.dp,
-                                                color = if (selected) {
-                                                    com.visualzyzy.chuxingdazi.ui.theme.Primary
-                                                } else {
-                                                    MaterialTheme.colorScheme.outline
-                                                },
-                                                shape = RoundedCornerShape(5.dp),
-                                            )
-                                            .background(
-                                                if (selected) com.visualzyzy.chuxingdazi.ui.theme.Primary else Color.Transparent,
-                                                RoundedCornerShape(5.dp),
-                                            ),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        if (selected) {
-                                            Text(text = "✓", color = Color.White, fontSize = 13.sp)
-                                        }
-                                    }
-                                    Spacer(modifier = Modifier.width(10.dp))
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = place.name,
-                                            fontSize = 13.5.sp,
-                                            fontWeight = FontWeight(600),
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                        Text(
-                                            // 第十六轮：缺省「暂无地址」，不再回退经纬度
-                                            // 遗留 #9（2026-11-18）：regionLabelOf 去重直辖市「北京市-北京市」
-                                            text = listOfNotNull(
-                                                categoriesById[place.categoryId]?.name,
-                                                com.visualzyzy.chuxingdazi.ui.common.regionLabelOf(place.province, place.city),
-                                            ).joinToString(" · ").ifBlank { "暂无地址" },
-                                            fontSize = 10.5.sp,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
+                                    Checkbox(checked = selected, onCheckedChange = null)
+                                    Spacer(Modifier.width(10.dp))
+                                    MemberPlaceLabel(place, categoriesById[place.categoryId]?.name, Modifier.weight(1f))
                                 }
                             }
-                            if (addCandidates.isEmpty()) {
+                            if (addCandidates.isEmpty()) item {
                                 Text(
-                                    text = if (allPlaces.isEmpty()) {
-                                        "点位库还是空的，先回主地图添加点位"
-                                    } else {
-                                        "没有匹配的点位（或都已在清单里）"
+                                    when {
+                                        currentMembers == null -> "正在核对清单成员…"
+                                        allPlaces.isEmpty() -> "点位库还是空的，先回主地图添加点位"
+                                        else -> "没有匹配的候选点位，已在清单里的点位不会重复显示"
                                     },
-                                    fontSize = 12.5.sp,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(vertical = 20.dp),
+                                    modifier = Modifier.padding(vertical = 16.dp),
                                 )
                             }
                         }
-                        Spacer(modifier = Modifier.height(10.dp))
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(46.dp)
-                                .background(
-                                    if (selectedForAdd.isEmpty()) MaterialTheme.colorScheme.surfaceVariant
-                                    else com.visualzyzy.chuxingdazi.ui.theme.Primary,
-                                    RoundedCornerShape(14.dp),
-                                )
-                                .clickable(enabled = selectedForAdd.isNotEmpty()) {
-                                    viewModel.addPlaces(selectedForAdd)
-                                    showAddSheet = false
-                                },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = if (selectedForAdd.isEmpty()) "确认添加" else "确认添加 · ${selectedForAdd.size} 个",
-                                color = if (selectedForAdd.isEmpty()) MaterialTheme.colorScheme.onSurfaceVariant else Color.White,
-                                fontSize = 14.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
+                        Button(
+                            enabled = selectedPlaces.isNotEmpty() && listMeta != null,
+                            onClick = { viewModel.addPlaces(selectedPlaces) },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text("确认添加 · ${selectedPlaces.size} 个") }
+                    } else {
+                        val added = result.items.count { it.status == MemberAddStatus.Added }
+                        val present = result.items.count { it.status == MemberAddStatus.AlreadyPresent }
+                        val failed = result.items.count { it.status == MemberAddStatus.Failed }
+                        val unverified = result.items.count { it.status == MemberAddStatus.Unverified }
+                        Text(
+                            if (pending) "正在添加 ${result.items.size} 个点位"
+                                else "已添加 $added 个，已在清单 $present 个，失败 $failed 个，待核对 $unverified 个",
+                            modifier = Modifier.padding(vertical = 6.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                        )
+                        LazyColumn(Modifier.heightIn(max = 320.dp).weight(1f, fill = false)) {
+                            items(result.items, key = { it.place.id }) { item ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    MemberPlaceLabel(item.place, categoriesById[item.place.categoryId]?.name, Modifier.weight(1f))
+                                    Text(item.status.label)
+                                }
+                            }
                         }
-                        Spacer(modifier = Modifier.navigationBarsPadding())
+                        if (result.canRetry) {
+                            Button(onClick = viewModel::retryMissingPlaces, modifier = Modifier.fillMaxWidth()) {
+                                Text("核对并重试未完成项")
+                            }
+                        }
+                        TextButton(onClick = close, enabled = !pending, modifier = Modifier.fillMaxWidth()) {
+                            Text("返回清单")
+                        }
                     }
                 }
             }
         }
+    }
+}
+
+private fun placeAddress(place: PlaceEntity): String =
+    place.address?.takeIf { it.isNotBlank() } ?: regionLabelOf(place.province, place.city) ?: "暂无地址"
+
+@Composable
+private fun MemberPlaceLabel(place: PlaceEntity, categoryName: String?, modifier: Modifier = Modifier) {
+    Column(modifier = modifier) {
+        Text(place.name, fontWeight = FontWeight.SemiBold)
+        Text(
+            listOfNotNull(placeAddress(place), categoryName).joinToString(" · "),
+            fontSize = 11.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
 

@@ -1,6 +1,7 @@
 package com.visualzyzy.chuxingdazi.ui.map
 
 import android.content.Context
+import android.view.View
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -227,6 +228,18 @@ fun rememberTencentMapState(
     return state
 }
 
+/** 模态覆盖地图时把 MapView 整体从无障碍树隐藏（含底图内部子控件），否则恢复默认语义。 */
+private fun applyHiddenFromAccessibility(view: View, hidden: Boolean) {
+    val target = if (hidden) {
+        View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+    } else {
+        View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+    }
+    if (view.importantForAccessibility != target) {
+        view.importantForAccessibility = target
+    }
+}
+
 /**
  * Compose 中承载腾讯 MapView。
  * 生命周期转发必须做全：onResume / onPause / onDestroy，否则泄漏或崩溃。
@@ -239,6 +252,7 @@ fun MapHost(
     modifier: Modifier = Modifier,
     onMapCreated: (() -> Unit)? = null,
     onMapDisposed: (() -> Unit)? = null,
+    hiddenFromAccessibility: Boolean = false,
 ) {
     val context = LocalContext.current
     var retryToken by remember { mutableIntStateOf(0) }
@@ -280,8 +294,12 @@ fun MapHost(
             controller.attach(mapView)
             // 登记销毁前 detach 钩子：MapView 销毁（资源 owner 释放/离开组合）时由销毁协调器在 onDestroy 前执行。
             registerTencentMapDetachHook(mapView, controller::detach)
+            applyHiddenFromAccessibility(mapView, hiddenFromAccessibility)
             onMapCreated?.invoke()
             mapView
+        },
+        update = { view ->
+            applyHiddenFromAccessibility(view, hiddenFromAccessibility)
         },
     )
 

@@ -22,6 +22,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -49,6 +51,14 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -92,11 +102,14 @@ fun RouteScreen(
     val selectedScheme by viewModel.selectedScheme.collectAsStateWithLifecycle()
     val staleLine by viewModel.staleLine.collectAsStateWithLifecycle()
     val loading by viewModel.loading.collectAsStateWithLifecycle()
+    val loadingTimeline by viewModel.loadingTimeline.collectAsStateWithLifecycle()
+    val timelineIssue by viewModel.timelineIssue.collectAsStateWithLifecycle()
     val errorMsg by viewModel.errorMsg.collectAsStateWithLifecycle()
     val planFailDialogMsg by viewModel.planFailDialogMsg.collectAsStateWithLifecycle()
     val timelineBadge by viewModel.timelineBadge.collectAsStateWithLifecycle()
     val orderEdited by viewModel.orderEdited.collectAsStateWithLifecycle()
     val myLocationFailed by viewModel.myLocationFailed.collectAsStateWithLifecycle()
+    val originRefreshing by viewModel.originRefreshing.collectAsStateWithLifecycle()
     val categoriesById by viewModel.categoriesById.collectAsStateWithLifecycle()
     val categories by viewModel.categories.collectAsStateWithLifecycle()
 
@@ -104,9 +117,11 @@ fun RouteScreen(
     var mapRetryToken by remember { mutableStateOf(0) }
     val mapState = com.visualzyzy.chuxingdazi.ui.map.rememberTencentMapState(context, mapRetryToken)
     var mapAttached by remember(mapState) { mutableStateOf(false) }
-    var showOriginPick by remember { mutableStateOf(false) }
-    var showDestPick by remember { mutableStateOf(false) }
+    var placePicker by remember { mutableStateOf<PickEndpoint?>(null) }
     var showNaviSheet by remember { mutableStateOf(false) }
+    var navigationPlan by remember { mutableStateOf<RouteViewModel.ConfirmedPlan?>(null) }
+    var sdkPlanning by remember { mutableStateOf(false) }
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
     var showNaviNotice by remember { mutableStateOf(false) }
     var pendingJumpApp by remember { mutableStateOf<com.visualzyzy.chuxingdazi.ui.navi.ExternalApp?>(null) }
     // S31 断链场景 A 预检（2026-11-26）：公交方案带算不出公交的段 → 进页前确认
@@ -115,31 +130,20 @@ fun RouteScreen(
     // S16 跳转丢途经点确认框「不再提示」：true = 有途经点跳转不再弹确认
     var viaDropAck by remember { mutableStateOf(false) }
 
-    // P35（2026-11-02）：起点区定位小图标 —— 授权流程 + 定位落起点
-    fun locateOriginNow() {
+    var originPermissionRequest by rememberSaveable { mutableStateOf<Long?>(null) }
+    fun locateOriginNow(request: Long) {
         OneShotLocator.locate(context) { lat, lng ->
-            if (lat != null && lng != null) {
-                viewModel.forceOriginMyLocation(lat, lng)
-            } else {
-                android.widget.Toast.makeText(
-                    context,
-                    "未获取到定位，请检查系统定位开关",
-                    android.widget.Toast.LENGTH_SHORT,
-                ).show()
-            }
+            viewModel.finishOriginLocation(request, lat, lng)
         }
     }
     val originLocateLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions(),
     ) { grants ->
-        if (grants.values.any { it }) {
-            locateOriginNow()
-        } else {
-            android.widget.Toast.makeText(
-                context,
-                "未授予定位权限，起点保持不变（无起终点时不能确认路线）",
-                android.widget.Toast.LENGTH_LONG,
-            ).show()
+        val request = originPermissionRequest
+        originPermissionRequest = null
+        if (request != null) {
+            if (grants.values.any { it }) locateOriginNow(request)
+            else viewModel.finishOriginLocation(request, null, null, denied = true)
         }
     }
 
@@ -156,37 +160,42 @@ fun RouteScreen(
     // 导航定位权限的会话状态：是否已经申请过一次（用来区分「从未问过」与系统不再弹框），
     // 以及当前要展示的权限说明（null = 不展示）。
     var naviAskedBefore by rememberSaveable { mutableStateOf(false) }
-    var naviPermissionPrompt by rememberSaveable { mutableStateOf<NavPermissionPreflight.Action?>(null) }
+    var naviPermissionPrompt by remember { mutableStateOf<NavPermissionPreflight.Action?>(null) }
 
-    // 应用内导航：算路节点 = 起点/途经/终点（GCJ02 直传，腾讯版免转换）
-    // 2026-11-21 方案 A 落地（#20 收口）：全 App 改用导航包内置地图库（官方形态）→
-    // 步行/骑行走导航 SDK 自建地图、native 0x58 崩溃根因链消除（真机验证，见
-    // docs/导航SDK自建地图-MapView共存备选方案.md §九）→ 应用内导航恢复**驾车/步行/
-    // 骑行**。2026-11-26 α 方案落地：步行/骑行算路同样带途经点（11-25 真机定案，
-    // App 上限 15 个）。2026-11-26 S31 应用内公交导航落地：公交不再拦截——
-    // 不走 NaviSdk.routePlanToNavi（公交无引擎算路），段数据来自 RoutePlanner 方案
-    // 直传 BusGuideActivity（Compose 浮层 = 步行引擎真引导 + 乘车卡编排）。
-    val launchBusGuide: () -> Unit = {
-        val scheme = schemes.getOrNull(selectedScheme)
-        val o = origin
-        val d = destination
-        if (scheme == null || o == null || d == null) {
-            android.widget.Toast.makeText(context, "请先确认路线", android.widget.Toast.LENGTH_SHORT).show()
-        } else {
-            com.visualzyzy.chuxingdazi.ui.navi.BusGuideActivity.pending =
-                com.visualzyzy.chuxingdazi.data.navi.PendingBusGuide(
-                    scheme = scheme,
-                    originName = o.name,
-                    dest = com.visualzyzy.chuxingdazi.data.navi.NodeLite(d.name, d.lat, d.lng),
-                    waypoints = wayStops.map {
-                        com.visualzyzy.chuxingdazi.data.navi.NodeLite(it.name, it.lat, it.lng)
-                    },
-                )
-            context.startActivity(
-                android.content.Intent(context, com.visualzyzy.chuxingdazi.ui.navi.BusGuideActivity::class.java)
-                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
+    fun currentNavigation(): RouteViewModel.ConfirmedPlan? =
+        navigationPlan?.takeIf { it == viewModel.confirmedPlan() }
+
+    fun clearNavigation() {
+        navigationPlan = null
+        showNaviSheet = false
+        pendingJumpApp = null
+        pendingTransitBreak = null
+        naviPermissionPrompt = null
+        sdkPlanning = false
+    }
+
+    LaunchedEffect(navigationPlan, phase, selectedScheme, origin, destination, mode, wayStops, originRefreshing) {
+        if (navigationPlan != null && currentNavigation() == null) clearNavigation()
+    }
+
+    fun launchBusGuide() {
+        val plan = currentNavigation() ?: return
+        val input = plan.input
+        val d = input.destination
+        com.visualzyzy.chuxingdazi.ui.navi.BusGuideActivity.pending =
+            com.visualzyzy.chuxingdazi.data.navi.PendingBusGuide(
+                scheme = plan.scheme,
+                originName = input.origin.name,
+                dest = com.visualzyzy.chuxingdazi.data.navi.NodeLite(d.name, d.lat, d.lng),
+                waypoints = input.waypoints.map {
+                    com.visualzyzy.chuxingdazi.data.navi.NodeLite(it.name, it.lat, it.lng)
+                },
             )
-        }
+        clearNavigation()
+        context.startActivity(
+            android.content.Intent(context, com.visualzyzy.chuxingdazi.ui.navi.BusGuideActivity::class.java)
+                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
     }
 
     // 导航定位权限的设备状态：精确/粗定位是否授权、系统是否还愿意弹框、本次会话是否问过。
@@ -211,56 +220,60 @@ fun RouteScreen(
         )
     }
 
-    // 权限齐备后的实际导航启动（原「开始导航」主体）：TTS 预热 → 公交交接或引擎算路。
-    // 本段不再做权限判定，调用方先经 NavPermissionPreflight 放行。
     val startInAppNavi: () -> Unit = naviStart@{
-        val o = origin ?: return@naviStart
-        val d = destination ?: return@naviStart
-        // 选「应用内导航」即刻预热系统 TTS 引擎：引擎初始化与算路（等 GPS fix 需数秒）
-        // 并行跑，引导开始播首条时通常已就绪；未就绪的播报由 SystemTtsBridge 的待播队列
-        // 兜底补播。步行段引擎播报同样走系统 TTS。
+        val plan = currentNavigation() ?: return@naviStart
+        val input = plan.input
         com.visualzyzy.chuxingdazi.data.navi.SystemTtsBridge.preheat(context)
-        if (mode == com.visualzyzy.chuxingdazi.data.tencent.TravelMode.TRANSIT) {
-            // 断链预检：带算不出公交的段 → 进页前确认「仍要出发/取消」
-            val scheme = schemes.getOrNull(selectedScheme)
-            if (scheme != null && scheme.transitLegFailures.isNotEmpty()) {
-                pendingTransitBreak = scheme.transitLegFailures
+        if (input.mode == TravelMode.TRANSIT) {
+            if (plan.scheme.transitLegFailures.isNotEmpty()) {
+                pendingTransitBreak = plan.scheme.transitLegFailures
             } else {
                 launchBusGuide()
             }
             return@naviStart
         }
-        // 首次算路要等引擎拿到 GPS fix 才回包，无反馈的空窗会被当成「卡顿/没反应」，
-        // 点击即给提示。
-        android.widget.Toast.makeText(
-            context,
-            "正在获取定位并规划导航路线，请稍候…",
-            android.widget.Toast.LENGTH_LONG,
-        ).show()
-        // 算路走 navix searchRoute（请求内部串行），成功后记录 pendingRouteId，
-        // NavGuideActivity 在 bindView 后调用 startNavigation。
-        com.visualzyzy.chuxingdazi.data.navi.NaviSdk.ensureInit(
+        sdkPlanning = true
+        val o = input.origin
+        val d = input.destination
+        val sdk = com.visualzyzy.chuxingdazi.data.navi.NaviSdk
+        sdk.ensureInit(
             context,
             onReady = {
-                com.visualzyzy.chuxingdazi.data.navi.NaviSdk.routePlanToNavi(
-                    context = context,
-                    start = Pair(o.lat, o.lng),
-                    via = wayStops.map { Pair(it.lat, it.lng) },
-                    end = Pair(d.lat, d.lng),
-                    travelMode = mode,
-                ) { ok, err ->
-                    if (ok) {
-                        context.startActivity(
-                            android.content.Intent(context, com.visualzyzy.chuxingdazi.ui.navi.NavGuideActivity::class.java)
-                                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
-                        )
-                    } else {
-                        android.widget.Toast.makeText(context, err ?: "算路失败", android.widget.Toast.LENGTH_SHORT).show()
+                scope.launch ready@{
+                    if (currentNavigation() !== plan || !sdkPlanning) return@ready
+                    sdk.planRoute(
+                        context = context,
+                        start = o.lat to o.lng,
+                        via = input.waypoints.map { it.lat to it.lng },
+                        end = d.lat to d.lng,
+                        travelMode = input.mode,
+                    ) { routeId, naviMode, _ ->
+                        scope.launch result@{
+                            if (currentNavigation() !== plan || !sdkPlanning) return@result
+                            clearNavigation()
+                            if (routeId != null && naviMode != null) {
+                                sdk.pendingRouteId = routeId
+                                sdk.pendingTravelMode = naviMode
+                                context.startActivity(
+                                    android.content.Intent(
+                                        context,
+                                        com.visualzyzy.chuxingdazi.ui.navi.NavGuideActivity::class.java,
+                                    ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
+                                )
+                            } else {
+                                viewModel.errorMsg.value = "导航算路失败，请检查路线后重试"
+                            }
+                        }
                     }
                 }
             },
-            onFail = { msg ->
-                android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show()
+            onFail = { _ ->
+                scope.launch {
+                    if (currentNavigation() === plan && sdkPlanning) {
+                        clearNavigation()
+                        viewModel.errorMsg.value = "导航服务未能启动，请稍后重试"
+                    }
+                }
             },
         )
     }
@@ -276,21 +289,15 @@ fun RouteScreen(
         when {
             !decision.requiresPermission -> startInAppNavi()
             decision.needsSettingsEntry -> naviPermissionPrompt = decision.action
-            else -> android.widget.Toast.makeText(
-                context,
-                "未获得定位权限，导航仍需要精确定位",
-                android.widget.Toast.LENGTH_LONG,
-            ).show()
+            else -> {
+                clearNavigation()
+                android.widget.Toast.makeText(context, "未获得精确定位权限，无法开始导航", android.widget.Toast.LENGTH_LONG).show()
+            }
         }
     }
 
     val launchInAppNavi: () -> Unit = navGuard@{
-        val o = origin
-        val d = destination
-        if (o == null || d == null) {
-            android.widget.Toast.makeText(context, "请先设置起终点", android.widget.Toast.LENGTH_SHORT).show()
-            return@navGuard
-        }
+        if (currentNavigation() == null) return@navGuard
         val decision = NavPermissionPreflight.evaluate(naviPermissionState())
         when (decision.action) {
             NavPermissionPreflight.Action.PROCEED -> startInAppNavi()
@@ -303,24 +310,27 @@ fun RouteScreen(
         }
     }
 
-    val distanceLabel = schemes.getOrNull(selectedScheme)?.let { distanceText(it.distanceM) } ?: ""
-    val scope = androidx.compose.runtime.rememberCoroutineScope()
-
-    val jumpExternal: (com.visualzyzy.chuxingdazi.ui.navi.ExternalApp) -> Unit = { app ->
-        val o = origin
-        val d = destination
-        if (o != null && d != null) {
-            // 第二十八轮：出行方式跟随所选（百度 mode/高德 t/腾讯 type），驾车时带途经点见 NaviSheets
-            com.visualzyzy.chuxingdazi.ui.navi.jumpToExternal(context, app, o, d, wayStops, mode)
-        }
+    fun jumpExternal(app: com.visualzyzy.chuxingdazi.ui.navi.ExternalApp) {
+        val input = currentNavigation()?.input ?: return
+        clearNavigation()
+        com.visualzyzy.chuxingdazi.ui.navi.jumpToExternal(
+            context,
+            app,
+            input.origin,
+            input.destination,
+            input.waypoints,
+            input.mode,
+        )
     }
 
     // 一次性定位我的位置（起点默认）+ 消费 S11/S21 回传
     LaunchedEffect(Unit) {
         viewModel.consumeTransfers()
         runCatching { Prefs.lastCity(context).first()?.takeIf { it.isNotBlank() }?.let { viewModel.city = it } }
-        OneShotLocator.locate(context) { lat, lng ->
-            if (lat != null && lng != null) viewModel.setMyLocation(lat, lng) else viewModel.markMyLocationFailed()
+        if (viewModel.requestInitialLocation()) {
+            OneShotLocator.locate(context) { lat, lng ->
+                if (lat != null && lng != null) viewModel.setMyLocation(lat, lng) else viewModel.markMyLocationFailed()
+            }
         }
     }
 
@@ -389,24 +399,17 @@ fun RouteScreen(
         }
     }
 
-    // 2026-11-16（-9，临时诊断期）：每次退出导航回 S10 后定位管线卡死（用户实测 errorMsg
-    // 「未获取到我的位置」红字常驻、主界面定位不动，重启才恢复）——回前台时检测「刚退出
-    // 导航」→ 重启定位客户端（新建 LocationClient）+ 重新定位，成功即清掉红字。
+    // 每次退出导航回 S10 后重新定位“我的位置”起点：退出时间戳去重由 ViewModel 负责，
+    // 重新进入组合也不会重复发起；结果交给 ViewModel 按请求序号与起点核对后处理。
     val resumeOwner = androidx.compose.ui.platform.LocalLifecycleOwner.current
-    val lastHandledGuideExit = remember { androidx.compose.runtime.mutableLongStateOf(0L) }
     androidx.compose.runtime.DisposableEffect(resumeOwner) {
         val obs = androidx.lifecycle.LifecycleEventObserver { _, event ->
             if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
                 val t = com.visualzyzy.chuxingdazi.data.navi.NaviSdk.lastGuideDestroyAt
-                if (t > 0 && t != lastHandledGuideExit.value) {
-                    lastHandledGuideExit.value = t
-                    com.visualzyzy.chuxingdazi.data.tencent.OneShotLocator.locate(context) { lat, lng ->
-                        if (lat != null && lng != null) {
-                            viewModel.setMyLocation(lat, lng)
-                            viewModel.errorMsg.value = null
-                        } else {
-                            viewModel.markMyLocationFailed()
-                        }
+                val request = viewModel.requestOriginRefreshAfterGuide(t)
+                if (request > 0L) {
+                    OneShotLocator.locate(context) { lat, lng ->
+                        viewModel.finishOriginRefresh(request, lat, lng)
                     }
                 }
             }
@@ -541,28 +544,30 @@ fun RouteScreen(
                                     contentDescription = "起点改为我的位置",
                                     tint = MaterialTheme.colorScheme.primary,
                                     modifier = Modifier
-                                        .size(20.dp)
-                                        .clickable {
+                                        .size(48.dp)
+                                        .clickable(role = Role.Button, enabled = !loadingTimeline && originPermissionRequest == null) {
+                                            val request = viewModel.requestOriginLocation()
                                             val fineGranted = androidx.core.content.ContextCompat.checkSelfPermission(
                                                 context,
                                                 android.Manifest.permission.ACCESS_FINE_LOCATION,
                                             ) == android.content.pm.PackageManager.PERMISSION_GRANTED
                                             if (fineGranted) {
-                                                locateOriginNow()
+                                                locateOriginNow(request)
                                             } else {
-                                                // P35：未授权 → 触发系统授权弹窗；拒绝时 Toast 且起点不变、界面不崩
+                                                originPermissionRequest = request
                                                 originLocateLauncher.launch(
                                                     arrayOf(android.Manifest.permission.ACCESS_FINE_LOCATION),
                                                 )
                                             }
-                                        },
+                                        }
+                                        .padding(14.dp),
                                 )
-                                Spacer(modifier = Modifier.width(8.dp))
                                 Text(
                                     text = if (origin != null) "修改点位" else "改为点位",
                                     fontSize = 11.sp,
                                     color = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.clickable { showOriginPick = true },
+                                    modifier = Modifier.clickable(enabled = !loadingTimeline, role = Role.Button) { placePicker = PickEndpoint.ORIGIN }
+                                        .semantics { contentDescription = "从点位选择起点" }.padding(vertical = 14.dp),
                                 )
                                 Text(text = "｜", fontSize = 11.sp, color = MaterialTheme.colorScheme.outlineVariant)
                                 // P53（2026-11-03）问题13：「地图搜点」文字颜色与「改为点位」一致（主色）
@@ -570,19 +575,21 @@ fun RouteScreen(
                                     text = "地图搜点",
                                     fontSize = 11.sp,
                                     color = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.clickable { onOpenPointSearch("origin") },
+                                    modifier = Modifier
+                                        .clickable(enabled = !loadingTimeline, role = Role.Button) { onOpenPointSearch("origin") }
+                                        .semantics { contentDescription = "起点地图搜点" },
                                 )
                             }
                         },
                     )
                     Divider()
                     // 途经区（最多可见 5 行，内部滚动；长按拖拽排序）
-                    val rowHeightPx = with(LocalDensity.current) { 46.dp.toPx() }
+                    val rowHeightPx = with(LocalDensity.current) { 48.dp.toPx() }
                     var dragIndex by remember { mutableStateOf(-1) }
                     var dragOffsetY by remember { mutableStateOf(0f) }
                     Column(
                         modifier = Modifier
-                            .heightIn(max = with(LocalDensity.current) { (46 * 5).dp })
+                            .heightIn(max = with(LocalDensity.current) { (48 * 5).dp })
                             .verticalScroll(rememberScrollState()),
                     ) {
                         wayStops.forEachIndexed { index, stop ->
@@ -591,7 +598,7 @@ fun RouteScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(46.dp)
+                                    .height(48.dp)
                                     .graphicsLayer {
                                         if (dragIndex == index) translationY = dragOffsetY
                                     }
@@ -621,6 +628,7 @@ fun RouteScreen(
                                                 dragOffsetY = 0f
                                             },
                                             onDragCancel = {
+                                                viewModel.onReorderFinished()
                                                 dragIndex = -1
                                                 dragOffsetY = 0f
                                             },
@@ -653,19 +661,12 @@ fun RouteScreen(
                                     modifier = Modifier.weight(1f),
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = "⠿",
-                                    fontSize = 14.sp,
-                                    color = MaterialTheme.colorScheme.outline,
-                                    modifier = Modifier.clickable { },
-                                )
-                                Text(
-                                    text = "×",
-                                    fontSize = 14.sp,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier
-                                        .clickable { viewModel.removeWay(index) }
-                                        .padding(start = 8.dp),
+                                WaypointOrderActions(
+                                    name = stop.name,
+                                    index = index,
+                                    count = wayStops.size,
+                                    onMove = { from, to -> viewModel.moveWay(from, to, stop.key) },
+                                    onRemove = { viewModel.removeWay(it, stop.key) },
                                 )
                             }
                         }
@@ -685,14 +686,17 @@ fun RouteScreen(
                                     text = "从点位选择",
                                     fontSize = 11.sp,
                                     color = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.clickable { showDestPick = true },
+                                    modifier = Modifier.clickable(enabled = !loadingTimeline, role = Role.Button) { placePicker = PickEndpoint.DESTINATION }
+                                        .semantics { contentDescription = "从点位选择终点" }.padding(vertical = 14.dp),
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
                                     text = "地图搜点",
                                     fontSize = 11.sp,
                                     color = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.clickable { onOpenPointSearch("destination") },
+                                    modifier = Modifier
+                                        .clickable(enabled = !loadingTimeline, role = Role.Button) { onOpenPointSearch("destination") }
+                                        .semantics { contentDescription = "终点地图搜点" },
                                 )
                             }
                         },
@@ -710,7 +714,7 @@ fun RouteScreen(
                             fontSize = 11.5.sp,
                             color = MaterialTheme.colorScheme.primary,
                             modifier = Modifier
-                                .clickable { viewModel.swapEnds() }
+                                .clickable(enabled = !loadingTimeline && origin != null && destination != null, role = Role.Button) { viewModel.swapEnds() }
                                 .padding(horizontal = 10.dp, vertical = 6.dp),
                         )
                         Spacer(modifier = Modifier.weight(1f))
@@ -719,7 +723,7 @@ fun RouteScreen(
                             fontSize = 12.5.sp,
                             color = MaterialTheme.colorScheme.primary,
                             fontWeight = FontWeight.Medium,
-                            modifier = Modifier.clickable(onClick = onOpenWaypointPicker),
+                            modifier = Modifier.clickable(enabled = !loadingTimeline, role = Role.Button, onClick = onOpenWaypointPicker),
                         )
                     }
                 }
@@ -733,7 +737,7 @@ fun RouteScreen(
                 shadowElevation = 3.dp,
                 modifier = Modifier.align(Alignment.CenterHorizontally),
             ) {
-                Row(modifier = Modifier.padding(4.dp)) {
+                Row(modifier = Modifier.padding(4.dp).selectableGroup()) {
                     listOf(
                         TravelMode.DRIVING to "驾车",
                         TravelMode.WALKING to "步行",
@@ -749,7 +753,7 @@ fun RouteScreen(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(16.dp))
                                 .background(if (selectedMode) Primary else Color.Transparent)
-                                .clickable { viewModel.setMode(m) }
+                                .selectable(selected = selectedMode, enabled = !loadingTimeline, role = Role.RadioButton) { viewModel.setMode(m) }
                                 .padding(horizontal = 12.dp, vertical = 6.dp),
                         )
                     }
@@ -783,9 +787,14 @@ fun RouteScreen(
                         )
                     }
                 }
-                errorMsg?.let { err ->
+                (timelineIssue ?: errorMsg)?.let { err ->
                     Spacer(modifier = Modifier.height(8.dp))
-                    Text(text = err, fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
+                    Text(
+                        text = err,
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    )
                 }
                 Spacer(modifier = Modifier.height(12.dp))
                 // 第十六轮（优化建议）：缺起点或终点时禁用「确认路线」，并写明缺哪一端
@@ -795,18 +804,20 @@ fun RouteScreen(
                 )
                 PrimaryButton(
                     text = when {
+                        loadingTimeline -> "正在读取当天安排…"
+                        originRefreshing -> "正在更新当前位置…"
                         loading -> "规划中…"
                         missingEnds.isNotEmpty() -> "确认路线（缺${missingEnds.joinToString("和")}）"
                         else -> "确认路线"
                     },
-                    enabled = !loading && missingEnds.isEmpty(),
+                    enabled = !loading && !loadingTimeline && !originRefreshing && timelineIssue == null && missingEnds.isEmpty(),
                 ) { viewModel.confirmRoute() }
             } else {
                 // 2026-11-15（用户定调，444.png）：方案卡改横向方块——n 个均分宽度（n<3 自动扩宽）、
                 // 压缩高度给地图留空间；原竖排列表与「N 条X路线」标题废除
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().selectableGroup(),
                 ) {
                     schemes.forEachIndexed { i, s ->
                         val sel = i == selectedScheme
@@ -821,11 +832,12 @@ fun RouteScreen(
                                     color = if (sel) Primary else Color.Transparent,
                                     shape = RoundedCornerShape(12.dp),
                                 )
-                                .clickable { viewModel.selectScheme(i) }
+                                .selectable(selected = sel, role = Role.RadioButton) { viewModel.selectScheme(i) }
+                                .semantics { contentDescription = "方案 ${i + 1}" }
                                 .padding(horizontal = 9.dp, vertical = 7.dp),
                         ) {
                             if (sel) {
-                                // 浮层小徽标：不占布局宽（占位尾距会让长标题截断，第三十一轮改浮层）
+                                // 方案的选中状态由单选项提供，角标仅用于视觉提示。
                                 Text(
                                     text = "✓",
                                     color = Primary,
@@ -833,6 +845,7 @@ fun RouteScreen(
                                     fontWeight = FontWeight.Bold,
                                     modifier = Modifier
                                         .align(Alignment.TopEnd)
+                                        .clearAndSetSemantics { }
                                         .padding(top = 2.dp, end = 4.dp),
                                 )
                             }
@@ -883,33 +896,12 @@ fun RouteScreen(
                         color = MaterialTheme.colorScheme.surfaceVariant,
                         modifier = Modifier
                             .weight(1f)
-                            .height(46.dp)
-                            .clickable {
-                                // S30 路线预览（决策 #98）：快照进 RoutePreviewStore（tempView 同族先例，
-                                // RouteScheme 含数百 LatLng 无法走 nav args）→ 跳转独立页；返回后 S10 状态不丢
-                                if (schemes.isNotEmpty()) {
-                                    RoutePreviewStore.snapshot = RoutePreviewStore.Snapshot(
-                                        mode = mode,
-                                        schemes = schemes,
-                                        selectedIndex = selectedScheme,
-                                        origin = origin?.let {
-                                            RoutePreviewStore.StopSnapshot(it.name, it.lat, it.lng)
-                                        },
-                                        destination = destination?.let {
-                                            RoutePreviewStore.StopSnapshot(it.name, it.lat, it.lng)
-                                        },
-                                        waypoints = wayStops.map { stop ->
-                                            RoutePreviewStore.StopSnapshot(
-                                                name = stop.name,
-                                                lat = stop.lat,
-                                                lng = stop.lng,
-                                                colorArgb = stop.placeId?.let { id -> categoriesById[id]?.color }
-                                                    ?.let(::parseRouteColor),
-                                            )
-                                        },
-                                    )
-                                    onPreview()
+                            .height(48.dp)
+                            .clickable(enabled = !originRefreshing, role = Role.Button) {
+                                val ready = viewModel.openPreview { stop ->
+                                    stop.placeId?.let { categoriesById[it]?.color }?.let(::parseRouteColor)
                                 }
+                                if (ready) onPreview()
                             },
                     ) {
                         Box(contentAlignment = Alignment.Center) {
@@ -920,11 +912,16 @@ fun RouteScreen(
                     Box(
                         modifier = Modifier
                             .weight(1.6f)
-                            .height(46.dp)
-                            .background(Primary, RoundedCornerShape(14.dp))
-                            .clickable {
-                                // 第九轮（2026-11-08）：点「开始导航」不再弹 S20（只在进入路线页时弹），直接弹 S16
-                                showNaviSheet = true
+                            .height(48.dp)
+                            .background(
+                                if (originRefreshing) Primary.copy(alpha = 0.55f) else Primary,
+                                RoundedCornerShape(14.dp),
+                            )
+                            .clickable(enabled = !originRefreshing, role = Role.Button) {
+                                viewModel.confirmedPlan()?.let {
+                                    navigationPlan = it
+                                    showNaviSheet = true
+                                }
                             },
                         contentAlignment = Alignment.Center,
                     ) {
@@ -941,28 +938,19 @@ fun RouteScreen(
 
         // 起点/终点「从点位选」浮层
         val allPlaces by viewModel.places.collectAsStateWithLifecycle()
-        if (showOriginPick) {
+        placePicker?.let { endpoint ->
             PlacePickSheet(
-                title = "起点改为…",
+                title = if (endpoint == PickEndpoint.ORIGIN) "起点改为…" else "终点改为…",
                 places = allPlaces,
                 categories = categories,
                 onPick = { place ->
-                    viewModel.setOrigin(RouteViewModel.Stop(placeId = place.id, name = place.name, lat = place.lat, lng = place.lng))
-                    showOriginPick = false
+                    if (placePicker == endpoint) {
+                        val stop = RouteViewModel.Stop(placeId = place.id, name = place.name, lat = place.lat, lng = place.lng)
+                        if (endpoint == PickEndpoint.ORIGIN) viewModel.setOrigin(stop) else viewModel.setDestination(stop)
+                        placePicker = null
+                    }
                 },
-                onDismiss = { showOriginPick = false },
-            )
-        }
-        if (showDestPick) {
-            PlacePickSheet(
-                title = "终点改为…",
-                places = allPlaces,
-                categories = categories,
-                onPick = { place ->
-                    viewModel.setDestination(RouteViewModel.Stop(placeId = place.id, name = place.name, lat = place.lat, lng = place.lng))
-                    showDestPick = false
-                },
-                onDismiss = { showDestPick = false },
+                onDismiss = { placePicker = null },
             )
         }
 
@@ -980,42 +968,50 @@ fun RouteScreen(
             )
         }
 
-        // S16 导航方式（每次点「开始导航」都重弹，§6 S16）
-        // 第二十三轮：传 travelMode——2026-11-20 起驾车/步行/骑行可用（骑行/步行有途经点时禁用），公交禁用
-        if (showNaviSheet) {
-            Box(modifier = Modifier.fillMaxSize()) {
-                com.visualzyzy.chuxingdazi.ui.navi.NaviMethodSheet(
-                    distanceText = distanceLabel,
-                    viaCount = wayStops.size,
-                    travelMode = mode,
-                    onStartInApp = launchInAppNavi,
-                onJump = { app ->
-                    // 第二十八轮：仅「真丢途经点」的组合（非驾车任意 App / 驾车跳高德）才弹确认——
-                    // 驾车跳百度/腾讯会带途经点（上限15），不再拦
-                    val dropsVia = wayStops.isNotEmpty() &&
-                        com.visualzyzy.chuxingdazi.ui.navi.jumpDropsWaypoints(app, mode)
-                    if (dropsVia && !viaDropAck) {
-                        pendingJumpApp = app
-                    } else {
-                        jumpExternal(app)
-                    }
+        val plan = currentNavigation()
+        if (showNaviSheet && plan != null) {
+            val input = plan.input
+            com.visualzyzy.chuxingdazi.ui.navi.NaviMethodSheet(
+                distanceText = distanceText(plan.scheme.distanceM),
+                viaCount = input.waypoints.size,
+                travelMode = input.mode,
+                onStartInApp = {
+                    showNaviSheet = false
+                    launchInAppNavi()
                 },
-                    onCopy = {
-                        origin?.let { o ->
-                            destination?.let { d ->
-                                com.visualzyzy.chuxingdazi.ui.navi.copyRouteText(context, o, d, wayStops, mode)
-                            }
-                        }
-                    },
-                    onDismiss = { showNaviSheet = false },
-                )
-            }
+                onJump = { app ->
+                    showNaviSheet = false
+                    val dropsVia = input.waypoints.isNotEmpty() &&
+                        com.visualzyzy.chuxingdazi.ui.navi.jumpDropsWaypoints(app, input.mode)
+                    if (dropsVia && !viaDropAck) pendingJumpApp = app else jumpExternal(app)
+                },
+                onCopy = {
+                    currentNavigation()?.input?.let { current ->
+                        com.visualzyzy.chuxingdazi.ui.navi.copyRouteText(
+                            context, current.origin, current.destination, current.waypoints, current.mode,
+                        )
+                    }
+                    clearNavigation()
+                },
+                onDismiss = { clearNavigation() },
+            )
+        }
+
+        if (sdkPlanning && plan != null) {
+            AlertDialog(
+                onDismissRequest = { clearNavigation() },
+                title = { Text("正在规划导航路线") },
+                text = { Text("正在获取定位并计算路线。") },
+                confirmButton = {
+                    androidx.compose.material3.TextButton(onClick = { clearNavigation() }) { Text("取消") }
+                },
+            )
         }
 
         // 跳转丢途经点二次确认（§6 S16）
         // 2026-11-26 α 方案落地后步行/骑行应用内导航可带途经点；2026-11-26 S31 落地后
         // 公交同样可带（分段拼接）→ 四方式均为真出口，inAppAvailable 恒 true
-        pendingJumpApp?.let { app ->
+        pendingJumpApp?.takeIf { plan != null }?.let { app ->
             com.visualzyzy.chuxingdazi.ui.navi.ViaDropConfirmDialog(
                 viaCount = wayStops.size,
                 inAppAvailable = true,
@@ -1035,7 +1031,7 @@ fun RouteScreen(
                     pendingJumpApp = null
                     launchInAppNavi()
                 },
-                onDismiss = { pendingJumpApp = null },
+                onDismiss = { clearNavigation() },
             )
         }
 
@@ -1062,7 +1058,7 @@ fun RouteScreen(
 
         // S31 断链场景 A 预检（§3.4，2026-11-26）：「第 N 段（a → a'）该时段无公交」
         // +「仍要出发」（走到断点再决定）/「取消」。文案短句（「提示一律简短」令）。
-        pendingTransitBreak?.let { fails ->
+        pendingTransitBreak?.takeIf { plan != null }?.let { fails ->
             val leg = fails.firstOrNull() ?: 0
             val names = buildList {
                 origin?.let { add(it.name) }
@@ -1072,7 +1068,7 @@ fun RouteScreen(
             val a = names.getOrNull(leg) ?: "起点"
             val b = names.getOrNull(leg + 1) ?: "终点"
             AlertDialog(
-                onDismissRequest = { pendingTransitBreak = null },
+                onDismissRequest = { clearNavigation() },
                 title = { Text(text = "第 ${leg + 1} 段该时段无公交", fontSize = 15.sp, fontWeight = FontWeight.SemiBold) },
                 text = { Text(text = "「$a → $b」该时段无可乘线路。仍可出发，走到断点时再选步行/骑行替代。", fontSize = 13.sp) },
                 confirmButton = {
@@ -1093,7 +1089,7 @@ fun RouteScreen(
                         text = "取消",
                         color = Color(0xFF8A93A3),
                         modifier = Modifier
-                            .clickable { pendingTransitBreak = null }
+                            .clickable { clearNavigation() }
                             .padding(8.dp),
                     )
                 },
@@ -1102,10 +1098,10 @@ fun RouteScreen(
 
         // 导航定位权限说明：拒绝过一次 → 先解释再申请；系统不再弹框 → 只给说明与「去设置」。
         // 两者共用同一个弹窗，区别在按钮与是否还能拉起系统授权框。
-        naviPermissionPrompt?.let { action ->
+        naviPermissionPrompt?.takeIf { plan != null }?.let { action ->
             val settingsOnly = action == NavPermissionPreflight.Action.SHOW_DENIED_EXPLANATION
             AlertDialog(
-                onDismissRequest = { naviPermissionPrompt = null },
+                onDismissRequest = { clearNavigation() },
                 title = {
                     Text(
                         text = if (settingsOnly) "定位权限已关闭" else "导航需要定位权限",
@@ -1132,6 +1128,7 @@ fun RouteScreen(
                             .clickable {
                                 naviPermissionPrompt = null
                                 if (settingsOnly) {
+                                    clearNavigation()
                                     openAppPermissionSettings(context)
                                 } else {
                                     naviAskedBefore = true
@@ -1148,7 +1145,7 @@ fun RouteScreen(
                         text = if (settingsOnly) "知道了" else "取消",
                         color = Color(0xFF8A93A3),
                         modifier = Modifier
-                            .clickable { naviPermissionPrompt = null }
+                            .clickable { clearNavigation() }
                             .padding(8.dp),
                     )
                 },
@@ -1164,6 +1161,8 @@ fun RouteScreen(
  * 行 = 分类色块图标 + 名称 + 「地址/区域 · 分类名」；单选，点行即回填并关闭。
  * 弹出期间系统返回键 = 关浮层（P141 同族；原 AlertDialog 在 Compose ui 1.7 下返回键会穿透）。
  */
+private enum class PickEndpoint { ORIGIN, DESTINATION }
+
 @Composable
 private fun PlacePickSheet(
     title: String,
@@ -1181,24 +1180,17 @@ private fun PlacePickSheet(
     }
     val categoriesById = remember(categories) { categories.associateBy { it.id } }
 
-    BackHandler(enabled = true) { onDismiss() }
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color(0x52000000))
-            .clickable(onClick = onDismiss),
+    androidx.compose.ui.window.Dialog(
+        onDismissRequest = onDismiss,
+        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
     ) {
+        val window = (androidx.compose.ui.platform.LocalView.current.parent as? androidx.compose.ui.window.DialogWindowProvider)?.window
+        androidx.compose.runtime.SideEffect { window?.setGravity(android.view.Gravity.BOTTOM) }
         Surface(
             shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
             color = MaterialTheme.colorScheme.surface,
             shadowElevation = 8.dp,
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .clickable(
-                    interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
-                    indication = null,
-                ) {},
+            modifier = Modifier.fillMaxWidth().statusBarsPadding().semantics { paneTitle = title },
         ) {
             Column(modifier = Modifier.padding(16.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1206,14 +1198,12 @@ private fun PlacePickSheet(
                         text = title,
                         fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(1f).semantics { heading() },
                     )
                     Icon(
                         imageVector = Icons.Filled.Close,
                         contentDescription = "关闭",
-                        modifier = Modifier
-                            .size(22.dp)
-                            .clickable(onClick = onDismiss),
+                        modifier = Modifier.size(48.dp).clickable(role = Role.Button, onClick = onDismiss).padding(13.dp),
                     )
                 }
                 Spacer(modifier = Modifier.height(10.dp))
@@ -1226,7 +1216,7 @@ private fun PlacePickSheet(
                 Spacer(modifier = Modifier.height(2.dp))
                 Column(
                     modifier = Modifier
-                        .height(320.dp)
+                        .heightIn(max = 320.dp)
                         .verticalScroll(rememberScrollState()),
                 ) {
                     filtered.forEach { place ->
@@ -1235,7 +1225,7 @@ private fun PlacePickSheet(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable { onPick(place) }
+                                .clickable(role = Role.Button) { onPick(place) }
                                 .padding(vertical = 8.dp),
                         ) {
                             Box(
@@ -1306,7 +1296,7 @@ private fun StopRow(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
-            .height(46.dp)
+            .height(48.dp)
             .padding(horizontal = 12.dp),
     ) {
         colorDot()
@@ -1332,6 +1322,36 @@ private fun StopRow(
 }
 
 @Composable
+internal fun WaypointOrderActions(
+    name: String,
+    index: Int,
+    count: Int,
+    onMove: (Int, Int) -> Unit,
+    onRemove: (Int) -> Unit,
+) {
+    val stop = "第 ${index + 1} 个途经点 $name"
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        WaypointAction("↑", "上移$stop", index > 0) { onMove(index, index - 1) }
+        WaypointAction("↓", "下移$stop", index < count - 1) { onMove(index, index + 1) }
+        WaypointAction("×", "移除$stop") { onRemove(index) }
+    }
+}
+
+@Composable
+private fun WaypointAction(symbol: String, label: String, enabled: Boolean = true, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .size(48.dp)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = label },
+        contentAlignment = Alignment.Center,
+    ) {
+        val tint = MaterialTheme.colorScheme.onSurfaceVariant
+        Text(symbol, color = if (enabled) tint else tint.copy(alpha = 0.35f), fontSize = 16.sp)
+    }
+}
+
+@Composable
 private fun Divider() {
     Box(
         modifier = Modifier
@@ -1347,9 +1367,9 @@ private fun PrimaryButton(text: String, enabled: Boolean = true, onClick: () -> 
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(46.dp)
+            .height(48.dp)
             .background(if (enabled) Primary else Primary.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
-            .clickable(enabled = enabled, onClick = onClick),
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         Text(text = text, color = Color.White, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)

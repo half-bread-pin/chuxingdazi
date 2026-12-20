@@ -3,6 +3,8 @@ package com.visualzyzy.chuxingdazi.ui.common
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -24,6 +26,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -62,14 +68,14 @@ fun CategorySelectorRow(
         androidx.compose.foundation.layout.FlowRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = modifier,
+            modifier = modifier.selectableGroup(),
         ) {
             squares()
         }
     } else {
         Row(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = modifier.horizontalScroll(scrollState),
+            modifier = modifier.horizontalScroll(scrollState).selectableGroup(),
         ) {
             squares()
         }
@@ -90,7 +96,8 @@ fun NewCategorySquare(onClick: () -> Unit) {
                 shape = RoundedCornerShape(11.dp),
             )
             .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.08f))
-            .clickable(onClick = onClick)
+            .semantics { contentDescription = "新建分类" }
+            .clickable(role = Role.Button, onClick = onClick)
             .padding(vertical = 6.dp),
     ) {
         Box(
@@ -101,6 +108,7 @@ fun NewCategorySquare(onClick: () -> Unit) {
         ) {
             Text(
                 text = "＋",
+                modifier = Modifier.clearAndSetSemantics {},
                 fontSize = 16.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.primary,
@@ -143,7 +151,7 @@ fun CategorySquare(
                 shape = RoundedCornerShape(11.dp),
             )
             .background(if (selected) color.copy(alpha = 0.08f) else MaterialTheme.colorScheme.surface)
-            .clickable(onClick = onClick)
+            .selectable(selected = selected, role = Role.RadioButton, onClick = onClick)
             .padding(vertical = 6.dp),
     ) {
         CategoryIconTinted(effectiveIconKey, 22.dp, color)

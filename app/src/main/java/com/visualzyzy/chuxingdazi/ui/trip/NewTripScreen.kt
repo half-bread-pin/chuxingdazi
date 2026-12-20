@@ -20,15 +20,15 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.DatePicker
-import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -36,31 +36,41 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TimeInput
-import androidx.compose.material3.rememberDatePickerState
-import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.mapSaver
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.toMutableStateList
+import androidx.compose.runtime.toMutableStateMap
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.visualzyzy.chuxingdazi.data.db.entity.PlaceEntity
+import com.visualzyzy.chuxingdazi.ui.common.SimpleDatePickerDialog
+import com.visualzyzy.chuxingdazi.ui.common.fullDateText
 import com.visualzyzy.chuxingdazi.ui.theme.Primary
-import java.time.Instant
 import java.time.LocalDate
-import java.time.ZoneId
+import java.time.YearMonth
 
 /** S24 新建行程（§6 S24）：名称 + 日期 + 初始点位（选填）→ 创建并进时间轴。
  *  P31（2026-11-02）：所选点位逐行给可选时间（开始/结束/持续三栏联动），全选填。 */
@@ -70,36 +80,42 @@ fun NewTripScreen(
     onClose: () -> Unit,
     onCreated: (tripId: String) -> Unit,
 ) {
-    val context = LocalContext.current
     val viewModel: NewTripViewModel = hiltViewModel()
     val places by viewModel.places.collectAsStateWithLifecycle()
     val categories by viewModel.categories.collectAsStateWithLifecycle()
     val isCreating by viewModel.isCreating.collectAsStateWithLifecycle()
     val creationError by viewModel.creationError.collectAsStateWithLifecycle()
+    androidx.activity.compose.BackHandler(enabled = isCreating) {}
     val categoriesById = remember(categories) { categories.associateBy { it.id } }
     val placesById = remember(places) { places.associateBy { it.id } }
 
-    var name by remember { mutableStateOf("") }
-    var startDate by remember { mutableStateOf<LocalDate?>(null) }
-    var endDate by remember { mutableStateOf<LocalDate?>(null) }
-    var showDatePicker by remember { mutableStateOf(false) }
-    var pickingStart by remember { mutableStateOf(true) }
-    var showPlacePicker by remember { mutableStateOf(false) }
-    // P31：保序（选择顺序 = 逐行时间设置行的顺序）
-    val selectedPlaceIds = remember { androidx.compose.runtime.mutableStateListOf<String>() }
-    // 每个所选点位的时间（第九轮：点击选择，不再手输）
-    val placeTimes = remember { androidx.compose.runtime.mutableStateMapOf<String, PlaceTimeInput>() }
-    // 当前弹时间选择器的点位（开始 / 结束）
-    var startPickFor by remember { mutableStateOf<String?>(null) }
-    var endPickFor by remember { mutableStateOf<String?>(null) }
+    var name by rememberSaveable { mutableStateOf("") }
+    var startDate by rememberSaveable { mutableStateOf<LocalDate?>(null) }
+    var endDate by rememberSaveable { mutableStateOf<LocalDate?>(null) }
+    var showDatePicker by rememberSaveable { mutableStateOf(false) }
+    var pickingStart by rememberSaveable { mutableStateOf(true) }
+    var showPlacePicker by rememberSaveable { mutableStateOf(false) }
+    val selectedPlaceIds = rememberSaveable(
+        saver = listSaver(
+            save = { it.toList() },
+            restore = { it.toMutableStateList() },
+        ),
+    ) { androidx.compose.runtime.mutableStateListOf<String>() }
+    val placeTimes = rememberSaveable(
+        saver = mapSaver(
+            save = { it.toMap() },
+            restore = { entries -> entries.map { (id, value) -> id to (value as PlaceTimeInput) }.toMutableStateMap() },
+        ),
+    ) { androidx.compose.runtime.mutableStateMapOf<String, PlaceTimeInput>() }
+    var startPickFor by rememberSaveable { mutableStateOf<String?>(null) }
+    var endPickFor by rememberSaveable { mutableStateOf<String?>(null) }
 
     val formError = newTripFormError(selectedPlaceIds, placesById, placeTimes)
+    val initialTimes = initialTripTimes(startDate, selectedPlaceIds, placeTimes)
     val dateText = when {
         startDate != null && endDate != null ->
-            "${TripTime.dateText(startDate!!)} – ${TripTime.dateText(endDate!!)} · ${
-                java.time.temporal.ChronoUnit.DAYS.between(startDate, endDate).toInt() + 1
-            } 天"
-        startDate != null -> "${TripTime.dateText(startDate!!)} 起 · 未定回程"
+            "共 ${java.time.temporal.ChronoUnit.DAYS.between(startDate, endDate).toInt() + 1} 天"
+        startDate != null -> "结束日期未定"
         else -> "未定日期（之后还能补）"
     }
 
@@ -116,14 +132,14 @@ fun NewTripScreen(
                     contentDescription = "返回",
                     modifier = Modifier
                         .size(26.dp)
-                        .clickable(onClick = onClose),
+                        .clickable(enabled = !isCreating, role = Role.Button, onClick = onClose),
                 )
                 Text(
                     text = "新建行程",
                     fontSize = 17.sp,
                     fontWeight = FontWeight.SemiBold,
                     textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).semantics { heading() },
                 )
                 Spacer(modifier = Modifier.width(26.dp))
             }
@@ -134,19 +150,17 @@ fun NewTripScreen(
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = 16.dp),
             ) {
-                Text(text = "名称", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(modifier = Modifier.height(6.dp))
                 OutlinedTextField(
                     value = name,
-                    // 遗留 #4 修复（2026-11-18）：旧「length ≤ 20」按字符数静默丢弃超长输入（无提示），
-                    // 且 S23 改名框完全没有限长。统一为 §6 S24「最多 20 字」的宽度语义
-                    //（半角 0.5 计，同 NameLimit）+ 超长截断 + Toast 提示。
                     onValueChange = {
                         name = com.visualzyzy.chuxingdazi.ui.common.NameLimit.clampTo(
                             it, TRIP_NAME_MAX_WIDTH, "行程名称最多20个字",
                         )
                     },
                     singleLine = true,
+                    enabled = !isCreating,
+                    label = { Text("行程名称") },
                     placeholder = { Text("例：杭州三日游", fontSize = 14.sp) },
                     shape = RoundedCornerShape(13.dp),
                     modifier = Modifier.fillMaxWidth(),
@@ -159,10 +173,10 @@ fun NewTripScreen(
                     Box(
                         modifier = Modifier
                             .weight(1f)
-                            .height(52.dp)
+                            .heightIn(min = 52.dp)
                             .clip(RoundedCornerShape(13.dp))
                             .background(MaterialTheme.colorScheme.surfaceVariant)
-                            .clickable {
+                            .clickable(enabled = !isCreating, role = Role.Button) {
                                 pickingStart = true
                                 showDatePicker = true
                             }
@@ -170,7 +184,7 @@ fun NewTripScreen(
                         contentAlignment = Alignment.CenterStart,
                     ) {
                         Text(
-                            text = startDate?.let { TripTime.dateText(it) } ?: "开始日期",
+                            text = startDate?.let { "开始 ${fullDateText(it)}" } ?: "开始日期",
                             fontSize = 13.5.sp,
                             color = if (startDate == null) MaterialTheme.colorScheme.outline else MaterialTheme.colorScheme.onSurface,
                         )
@@ -178,20 +192,18 @@ fun NewTripScreen(
                     Box(
                         modifier = Modifier
                             .weight(1f)
-                            .height(52.dp)
+                            .heightIn(min = 52.dp)
                             .clip(RoundedCornerShape(13.dp))
                             .background(MaterialTheme.colorScheme.surfaceVariant)
-                            .clickable {
-                                if (startDate != null) {
-                                    pickingStart = false
-                                    showDatePicker = true
-                                }
+                            .clickable(enabled = !isCreating && startDate != null, role = Role.Button) {
+                                pickingStart = false
+                                showDatePicker = true
                             }
                             .padding(horizontal = 12.dp),
                         contentAlignment = Alignment.CenterStart,
                     ) {
                         Text(
-                            text = endDate?.let { TripTime.dateText(it) } ?: "结束日期",
+                            text = endDate?.let { "结束 ${fullDateText(it)}" } ?: "结束日期",
                             fontSize = 13.5.sp,
                             color = if (endDate == null) MaterialTheme.colorScheme.outline else MaterialTheme.colorScheme.onSurface,
                         )
@@ -233,10 +245,12 @@ fun NewTripScreen(
                                 text = "×",
                                 fontSize = 13.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.clickable {
-                                    selectedPlaceIds.remove(id)
-                                    placeTimes.remove(id)
-                                },
+                                modifier = Modifier
+                                    .semantics { contentDescription = "移除 ${place?.name ?: "已删除的点位"}" }
+                                    .clickable(enabled = !isCreating, role = Role.Button) {
+                                        selectedPlaceIds.remove(id)
+                                        placeTimes.remove(id)
+                                    },
                             )
                         }
                     }
@@ -247,7 +261,7 @@ fun NewTripScreen(
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
                             .background(Primary.copy(alpha = 0.08f))
-                            .clickable { showPlacePicker = true }
+                            .clickable(enabled = !isCreating, role = Role.Button) { showPlacePicker = true }
                             .padding(horizontal = 12.dp, vertical = 7.dp),
                     )
                 }
@@ -290,6 +304,7 @@ fun NewTripScreen(
                         Spacer(modifier = Modifier.height(6.dp))
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             TimePickBox(
+                                placeName = place.name,
                                 label = "开始",
                                 text = when {
                                     input.allDay -> "全天"
@@ -297,11 +312,12 @@ fun NewTripScreen(
                                     else -> "点击选择"
                                 },
                                 filled = input.startMin != null,
-                                enabled = startDate != null,
+                                enabled = !isCreating && startDate != null,
                                 onClick = { startPickFor = id },
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             TimePickBox(
+                                placeName = place.name,
                                 label = "结束",
                                 text = when {
                                     !input.hasEnd -> if (input.startMin != null) "点击选择" else "—"
@@ -309,7 +325,7 @@ fun NewTripScreen(
                                     else -> minutesToHhmm(input.endMin % 1440)
                                 },
                                 filled = input.hasEnd,
-                                enabled = startDate != null && input.startMin != null,
+                                enabled = !isCreating && startDate != null && input.startMin != null,
                                 onClick = { endPickFor = id },
                             )
                             if (crossDays > 0) {
@@ -336,8 +352,8 @@ fun NewTripScreen(
                                 )
                                 Spacer(modifier = Modifier.height(2.dp))
                                 Row {
-                                    val canMinus = input.hasEnd && input.endMin - 1440 >= (input.startMin ?: 0)
-                                    val canPlus = input.hasEnd &&
+                                    val canMinus = !isCreating && input.hasEnd && input.endMin - 1440 >= (input.startMin ?: 0)
+                                    val canPlus = !isCreating && input.hasEnd &&
                                         input.endMin + 1440 <= (input.startMin ?: 0) + MAX_INITIAL_SCHEDULE_MINUTES
                                     Text(
                                         text = "−1天",
@@ -349,7 +365,8 @@ fun NewTripScreen(
                                                 if (canMinus) Primary.copy(alpha = 0.5f) else MaterialTheme.colorScheme.outlineVariant,
                                                 RoundedCornerShape(6.dp),
                                             )
-                                            .clickable(enabled = canMinus) {
+                                            .semantics { contentDescription = "将${place.name}的结束日期提前一天" }
+                                            .clickable(enabled = canMinus, role = Role.Button) {
                                                 placeTimes[id] = input.copy(endMin = input.endMin - 1440)
                                             }
                                             .padding(horizontal = 5.dp, vertical = 2.dp),
@@ -365,7 +382,8 @@ fun NewTripScreen(
                                                 if (canPlus) Primary.copy(alpha = 0.5f) else MaterialTheme.colorScheme.outlineVariant,
                                                 RoundedCornerShape(6.dp),
                                             )
-                                            .clickable(enabled = canPlus) {
+                                            .semantics { contentDescription = "将${place.name}的结束日期延后一天" }
+                                            .clickable(enabled = canPlus, role = Role.Button) {
                                                 placeTimes[id] = input.copy(endMin = input.endMin + 1440)
                                             }
                                             .padding(horizontal = 5.dp, vertical = 2.dp),
@@ -379,7 +397,6 @@ fun NewTripScreen(
                                 text = duration?.toString() ?: "—",
                                 filled = duration != null,
                                 enabled = false,
-                                onClick = {},
                             )
                         }
                     }
@@ -394,7 +411,7 @@ fun NewTripScreen(
                 }
                 Spacer(modifier = Modifier.height(10.dp))
                 Text(
-                    text = "建好直接进这条行程的时间轴，上面这些点位会落在待安排池里，拖到具体时段就算排好。",
+                    text = "已填齐起止时间的点位会出现在时间轴，其余点位进入待安排池。",
                     fontSize = 11.5.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     lineHeight = 17.sp,
@@ -413,10 +430,18 @@ fun NewTripScreen(
                         text = message,
                         color = MaterialTheme.colorScheme.error,
                         fontSize = 12.sp,
-                        modifier = Modifier.padding(bottom = 8.dp),
+                        modifier = Modifier.padding(bottom = 8.dp).semantics { liveRegion = LiveRegionMode.Polite },
                     )
                 }
                 val canCreate = name.isNotBlank() && formError == null && !isCreating
+                if (selectedPlaceIds.isNotEmpty()) {
+                    Text(
+                        text = "${initialTimes.size} 个点位已填完整时间，" +
+                            "${selectedPlaceIds.size - initialTimes.size} 个点位创建后待安排",
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(bottom = 8.dp),
+                    )
+                }
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -425,14 +450,8 @@ fun NewTripScreen(
                             if (canCreate) Primary else MaterialTheme.colorScheme.surfaceVariant,
                             RoundedCornerShape(14.dp),
                         )
-                        .clickable(enabled = canCreate) {
-                            val times = selectedPlaceIds.mapNotNull { id ->
-                                val input = placeTimes[id] ?: return@mapNotNull null
-                                val start = input.startMin ?: return@mapNotNull null
-                                if (!input.hasEnd) return@mapNotNull null
-                                id to (start to input.endMin)
-                            }.toMap()
-                            viewModel.create(name, startDate, endDate, selectedPlaceIds.toSet(), times) { tripId ->
+                        .clickable(enabled = canCreate, role = Role.Button) {
+                            viewModel.create(name, startDate, endDate, selectedPlaceIds.toSet(), initialTimes) { tripId ->
                                 onCreated(tripId)
                             }
                         },
@@ -448,13 +467,12 @@ fun NewTripScreen(
             }
         }
 
-        // 日期选择器
-        // P81（2026-11-05）：M3 DatePickerDialog 的星期行在中文环境被裁成「星星星星星」，
-        // 且 material3 1.3.0 下字体 token 已改走 BodyLarge，Typography 覆写实测无效
-        // （javap DatePickerModalTokens.getWeekdaysLabelTextFont 实证 + 真机复核）。
-        // 改为自绘 SimpleDatePickerDialog：星期行「一二三四五六日」、月份切换、今天描边、选中实心，行为与原 M3 一致。
         if (showDatePicker) {
-            com.visualzyzy.chuxingdazi.ui.common.SimpleDatePickerDialog(
+            SimpleDatePickerDialog(
+                title = if (pickingStart) "选择开始日期" else "选择结束日期",
+                initialSelected = if (pickingStart) startDate else endDate,
+                initialMonth = (if (pickingStart) startDate else endDate ?: startDate)?.let(YearMonth::from),
+                earliestDate = if (pickingStart) null else startDate,
                 onDismiss = { showDatePicker = false },
                 onConfirm = { date ->
                     if (pickingStart) {
@@ -468,97 +486,44 @@ fun NewTripScreen(
             )
         }
 
-        // 开始时间选择（第九轮）：24 小时制滚轮；「全天」= 00:00–24:00
         startPickFor?.let { id ->
             val input = placeTimes[id] ?: PlaceTimeInput()
-            val init = input.startMin ?: 540
-            val state = rememberTimePickerState(initialHour = init / 60, initialMinute = init % 60, is24Hour = true)
-            AlertDialog(
-                onDismissRequest = { startPickFor = null },
-                title = { Text("选择开始时间", fontSize = 15.sp, fontWeight = FontWeight.SemiBold) },
-                text = {
-                    Column {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(Primary.copy(alpha = 0.08f))
-                                .border(1.dp, Primary.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
-                                .clickable {
-                                    placeTimes[id] = PlaceTimeInput(startMin = 0, allDay = true, endMin = 1440, hasEnd = true)
-                                    startPickFor = null
-                                }
-                                .padding(vertical = 10.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(text = "全天（00:00 – 24:00）", fontSize = 13.sp, color = Primary, fontWeight = FontWeight.SemiBold)
-                        }
-                        Spacer(modifier = Modifier.height(10.dp))
-                        Text(
-                            text = "或选择具体时间（24 小时制）",
-                            fontSize = 11.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        TimeInput(state = state)
-                    }
+            InitialTimeDialog(
+                title = "${placesById[id]?.name.orEmpty()} · 开始时间",
+                initialMinuteOfDay = input.startMin ?: 540,
+                allowMidnightEnd = false,
+                onDismiss = { startPickFor = null },
+                onAllDay = {
+                    placeTimes[id] = PlaceTimeInput(startMin = 0, allDay = true, endMin = 1440, hasEnd = true)
+                    startPickFor = null
                 },
-                confirmButton = {
-                    TextButton(onClick = {
-                        // 2026-11-22 修复 #2：吸附 5 分钟→1 分钟（原值直存，S24 与 S15 对齐）
-                        val picked = state.hour * 60 + state.minute
-                        val prev = placeTimes[id] ?: PlaceTimeInput()
-                        // 结束不得早于开始：早于则贴齐开始（= 0 分钟持续）
-                        val newEnd = if (prev.hasEnd && prev.endMin < picked) picked else prev.endMin
-                        placeTimes[id] = prev.copy(startMin = picked, allDay = false, endMin = newEnd)
-                        startPickFor = null
-                    }) { Text("确定") }
+                onConfirm = { picked ->
+                    val end = if (input.hasEnd) maxOf(input.endMin, picked) else input.endMin
+                    placeTimes[id] = input.copy(startMin = picked, allDay = false, endMin = end)
+                    startPickFor = null
                 },
-                dismissButton = { TextButton(onClick = { startPickFor = null }) { Text("取消") } },
             )
         }
 
-        // 结束时间选择（第九轮）：24 小时制；跨天用行内 +1天/−1天 按钮调整；不得早于开始
         endPickFor?.let { id ->
             val input = placeTimes[id] ?: PlaceTimeInput()
             val start = input.startMin ?: 0
-            // endMin=1440 视为当天 24:00；跨天部分保持，只改当天分钟
             val dayShift = if (input.hasEnd && input.endMin > 1440) input.endMin / 1440 else 0
-            val init = if (input.hasEnd) {
-                (if (input.endMin == 1440) 1380 else input.endMin % 1440)
-            } else {
-                (start + 60).coerceAtMost(1435)
-            }
-            val state = rememberTimePickerState(initialHour = init / 60, initialMinute = init % 60, is24Hour = true)
-            AlertDialog(
-                onDismissRequest = { endPickFor = null },
-                title = { Text("选择结束时间", fontSize = 15.sp, fontWeight = FontWeight.SemiBold) },
-                text = {
-                    Column {
-                        Text(
-                            text = "结束与开始跨天时，用行旁的「+1天/−1天」调整",
-                            fontSize = 11.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        TimeInput(state = state)
-                    }
+            val initialMinute = if (input.hasEnd) input.endMin - dayShift * 1440 else (start + 60).coerceAtMost(1439)
+            InitialTimeDialog(
+                title = "${placesById[id]?.name.orEmpty()} · 结束时间",
+                initialMinuteOfDay = initialMinute,
+                allowMidnightEnd = dayShift == 0,
+                onDismiss = { endPickFor = null },
+                onConfirm = { picked ->
+                    val end = maxOf(start, dayShift * 1440 + picked)
+                    placeTimes[id] = input.copy(endMin = end, hasEnd = true, allDay = false)
+                    endPickFor = null
                 },
-                confirmButton = {
-                    TextButton(onClick = {
-                        // 2026-11-22 修复 #2：吸附 5 分钟→1 分钟（原值直存）
-                        val picked = state.hour * 60 + state.minute
-                        var newEnd = dayShift * 1440 + picked
-                        if (newEnd < start) newEnd = start // 不得早于开始（可为 0 分钟持续）
-                        placeTimes[id] = input.copy(endMin = newEnd, hasEnd = true, allDay = false)
-                        endPickFor = null
-                    }) { Text("确定") }
-                },
-                dismissButton = { TextButton(onClick = { endPickFor = null }) { Text("取消") } },
             )
         }
 
-        // 点位选择浮层（S25 简版；第九轮：加与 S29 同源的多模式搜索，弹层加高容纳搜索区）
         if (showPlacePicker) {
-            androidx.activity.compose.BackHandler(enabled = true) { showPlacePicker = false }
             var pickerBars by remember { mutableStateOf(listOf(com.visualzyzy.chuxingdazi.ui.common.PlaceSearchBar())) }
             val markedProvinces = remember(places) {
                 places.mapNotNull { it.province?.takeIf { p -> p.isNotBlank() } }.distinct()
@@ -569,23 +534,19 @@ fun NewTripScreen(
                     bars = pickerBars,
                 )
             }
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color(0x59000000))
-                    .clickable { showPlacePicker = false },
-            )
+            Dialog(onDismissRequest = { showPlacePicker = false }) {
             Surface(
-                shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+                shape = RoundedCornerShape(24.dp),
                 color = MaterialTheme.colorScheme.surface,
                 shadowElevation = 8.dp,
-                modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(modifier = Modifier.padding(16.dp).navigationBarsPadding()) {
                     Text(
                         text = "从点位库挑（可多选）",
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.semantics { heading() },
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     com.visualzyzy.chuxingdazi.ui.common.PlaceSearchBarsSection(
@@ -597,7 +558,8 @@ fun NewTripScreen(
                     Spacer(modifier = Modifier.height(2.dp))
                     Column(
                         modifier = Modifier
-                            .height(430.dp)
+                            .weight(1f, fill = false)
+                            .heightIn(max = 430.dp)
                             .verticalScroll(rememberScrollState()),
                     ) {
                         pickerCandidates.forEach { place ->
@@ -605,11 +567,11 @@ fun NewTripScreen(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable {
-                                        if (selected) {
+                                    .toggleable(value = selected, role = Role.Checkbox) { checked ->
+                                        if (!checked) {
                                             selectedPlaceIds.remove(place.id)
                                             placeTimes.remove(place.id)
-                                        } else {
+                                        } else if (place.id !in selectedPlaceIds) {
                                             selectedPlaceIds.add(place.id)
                                         }
                                     }
@@ -626,7 +588,8 @@ fun NewTripScreen(
                                             if (selected) Primary else Color.Transparent,
                                             CircleShape,
                                         )
-                                        .border(1.5.dp, Primary, CircleShape),
+                                        .border(1.5.dp, Primary, CircleShape)
+                                        .clearAndSetSemantics { },
                                     textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                                 )
                                 Spacer(modifier = Modifier.width(10.dp))
@@ -668,12 +631,13 @@ fun NewTripScreen(
                             .fillMaxWidth()
                             .height(44.dp)
                             .background(Primary, RoundedCornerShape(13.dp))
-                            .clickable { showPlacePicker = false },
+                            .clickable(role = Role.Button) { showPlacePicker = false },
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(text = "完成", color = Color.White, fontWeight = FontWeight.SemiBold)
                     }
                 }
+            }
             }
         }
     }
@@ -690,9 +654,23 @@ data class PlaceTimeInput(
     val allDay: Boolean = false,
     val endMin: Int = 0,
     val hasEnd: Boolean = false,
-)
+) : java.io.Serializable
 
 private const val MAX_INITIAL_SCHEDULE_MINUTES = 30 * 1440
+
+internal fun initialTripTimes(
+    startDate: LocalDate?,
+    selectedPlaceIds: List<String>,
+    placeTimes: Map<String, PlaceTimeInput>,
+): Map<String, Pair<Int, Int>> {
+    if (startDate == null) return emptyMap()
+    return selectedPlaceIds.mapNotNull { id ->
+        val input = placeTimes[id] ?: return@mapNotNull null
+        val start = input.startMin ?: return@mapNotNull null
+        if (!input.hasEnd) return@mapNotNull null
+        id to (start to input.endMin)
+    }.toMap()
+}
 
 internal fun newTripFormError(
     selectedPlaceIds: List<String>,
@@ -713,7 +691,7 @@ internal fun newTripFormError(
 }
 
 private fun minutesToHhmm(total: Int): String =
-    "%02d:%02d".format((total % 1440) / 60, total % 60)
+    "%02d:%02d".format(total / 60, total % 60)
 
 private fun durationShortText(minutes: Int): String = when {
     minutes >= 1440 -> "${minutes / 1440} 天 ${(minutes % 1440) / 60} 小时"
@@ -721,17 +699,81 @@ private fun durationShortText(minutes: Int): String = when {
     else -> "$minutes 分钟"
 }
 
-/** 第九轮：紧凑可点时间框（替代原过高的 OutlinedTextField；持续时间框 = 只读）。 */
+@Composable
+private fun InitialTimeDialog(
+    title: String,
+    initialMinuteOfDay: Int,
+    allowMidnightEnd: Boolean,
+    onDismiss: () -> Unit,
+    onAllDay: (() -> Unit)? = null,
+    onConfirm: (Int) -> Unit,
+) {
+    var hour by remember { mutableStateOf((initialMinuteOfDay / 60).toString().padStart(2, '0')) }
+    var minute by remember { mutableStateOf((initialMinuteOfDay % 60).toString().padStart(2, '0')) }
+    val value = initialTimeMinutes(hour, minute, allowMidnightEnd)
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = {
+            Column {
+                onAllDay?.let { TextButton(onClick = it) { Text("全天（00:00 至 24:00）") } }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = hour,
+                        onValueChange = { hour = it },
+                        label = { Text("小时") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedTextField(
+                        value = minute,
+                        onValueChange = { minute = it },
+                        label = { Text("分钟") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                Text(
+                    text = if (allowMidnightEnd) "小时 0 至 23，分钟 0 至 59；当天结束可填 24:00"
+                    else "小时 0 至 23，分钟 0 至 59",
+                    color = if (value == null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 12.sp,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = value != null, onClick = { value?.let(onConfirm) }) { Text("确定") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+    )
+}
+
+internal fun initialTimeMinutes(hour: String, minute: String, allowMidnightEnd: Boolean): Int? {
+    val h = hour.toIntOrNull() ?: return null
+    val m = minute.toIntOrNull() ?: return null
+    return when {
+        h in 0..23 && m in 0..59 -> h * 60 + m
+        allowMidnightEnd && h == 24 && m == 0 -> 1440
+        else -> null
+    }
+}
+
 @Composable
 private fun TimePickBox(
+    placeName: String? = null,
     label: String,
     text: String,
     filled: Boolean,
     enabled: Boolean,
-    onClick: () -> Unit,
+    onClick: (() -> Unit)? = null,
 ) {
     Column(modifier = Modifier.widthIn(min = if (label.length > 3) 92.dp else 64.dp)) {
-        Text(text = label, fontSize = 9.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+        Text(
+            text = label, fontSize = 9.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1,
+            modifier = if (onClick == null) Modifier else Modifier.clearAndSetSemantics {},
+        )
         Spacer(modifier = Modifier.height(2.dp))
         Box(
             modifier = Modifier
@@ -749,7 +791,12 @@ private fun TimePickBox(
                     if (filled && enabled) Primary.copy(alpha = 0.5f) else MaterialTheme.colorScheme.outlineVariant,
                     RoundedCornerShape(8.dp),
                 )
-                .clickable(enabled = enabled, onClick = onClick)
+                .then(
+                    if (onClick == null) Modifier
+                    else Modifier
+                        .semantics { contentDescription = "$placeName，${label}时间，$text" }
+                        .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
+                )
                 .padding(horizontal = 8.dp, vertical = 6.dp),
             contentAlignment = Alignment.Center,
         ) {
@@ -758,6 +805,7 @@ private fun TimePickBox(
                 fontSize = 12.sp,
                 fontWeight = if (filled) FontWeight.SemiBold else FontWeight.Normal,
                 color = if (filled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.outline,
+                modifier = if (onClick == null) Modifier else Modifier.clearAndSetSemantics {},
             )
         }
     }
